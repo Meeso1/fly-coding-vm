@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 
 from .config import ConfigError
 from .fly import Runner, proxy_up
@@ -119,3 +121,191 @@ def sessions(r: Runner, *, as_json: bool) -> None:
             print(f"{sid}  ${cost:.4f}  {directory}  {title}  (updated {updated})")
         if not rows:
             print("(no sessions)")
+
+
+# --- single-session view: metadata + full conversation ----------------------
+
+DEFAULT_TEXT_LIMIT = 600  # chars of message text shown per part unless --full
+
+
+def _fmt_ms(value: object) -> str:
+    """Epoch-ms timestamp -> 'YYYY-MM-DD HH:MM:SS UTC' ('?' on garbage)."""
+    try:
+        return datetime.fromtimestamp(
+            float(value) / 1000, tz=timezone.utc  # type: ignore[arg-type]
+        ).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (TypeError, ValueError, OSError, OverflowError):
+        return "?"
+
+
+def _truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"… [{len(text) - limit} more chars, --full to show]"
+
+
+def session_meta(r: Runner, sid: str) -> dict:
+    """GET /api/session/{sid} -> the session metadata object."""
+    body = request(r, "GET", f"/api/session/{sid}")
+    if r.cfg.dry_run:
+        return {}
+    data = body.get("data") if isinstance(body, dict) else None
+    return data if isinstance(data, dict) else body
+
+
+def all_messages(r: Runner, sid: str, *, max_pages: int = 100) -> list[dict]:
+    """GET /api/session/{sid}/message with full cursor pagination.
+
+    The API returns messages NEWEST-first; pages are followed via
+    ``cursor.next`` (URL-quoted) until exhausted, a page comes back empty,
+    or ``max_pages`` is hit (safety cap).
+    """
+    msgs: list[dict] = []
+    cursor: str | None = None
+    for _ in range(max_pages):
+        path = f"/api/session/{sid}/message"
+        if cursor:
+            path += "?cursor=" + urllib.parse.quote(cursor, safe="")
+        body = request(r, "GET", path)
+        if r.cfg.dry_run:
+            return msgs
+        data = body.get("data") or []
+        msgs.extend(data)
+        cursor = (body.get("cursor") or {}).get("next")
+        if not cursor or not data:
+            break
+    return msgs
+
+
+def _print_text(text: str, *, full: bool, limit: int, indent: str) -> None:
+    shown = text if full else _truncate(text, limit)
+    for line in shown.splitlines() or [""]:
+        print(f"{indent}{line}")
+
+
+def _print_error(err: dict, *, full: bool, limit: int) -> None:
+    status = err.get("status")
+    head = f"ERROR {err.get('type', '?')}" + (f" (HTTP {status})" if status else "")
+    msg = str(err.get("message", ""))
+    print(f"   {head}: {msg if full else _truncate(msg, limit)}")
+
+
+def _print_session_header(s: dict) -> None:
+    loc = (s.get("location") or {}).get("directory", "")
+    model = s.get("model")
+    model_str = (
+        f"{model.get('providerID')}/{model.get('id')}" if isinstance(model, dict) else "-"
+    )
+    tokens = s.get("tokens") or {}
+    t = s.get("time") or {}
+    print(f"session {s.get('id', '')}  title={s.get('title', '')!r}  dir={loc}")
+    print(
+        f"  outcome={s.get('outcome', '?')}  cost=${_as_float(s.get('cost')):.4f}  "
+        f"model={model_str}  tokens in={tokens.get('input', 0)} out={tokens.get('output', 0)}"
+    )
+    print(
+        f"  created={_fmt_ms(t.get('created'))}  updated={_fmt_ms(t.get('updated'))}  "
+        f"busy={_fmt_ms(t.get('busy'))}  idle={_fmt_ms(t.get('idle'))}"
+    )
+
+
+def _print_message(m: dict, *, full: bool, limit: int) -> None:
+    t = m.get("time") or {}
+    created = _fmt_ms(t.get("created"))
+    mtype = m.get("type", "?")
+    if mtype == "user":
+        print(f"== {m.get('id', '')}  user  {created}")
+        _print_text(str(m.get("text") or ""), full=full, limit=limit, indent="   ")
+        return
+    if mtype == "assistant":
+        model = m.get("model") or {}
+        model_str = f"{model.get('providerID', '?')}/{model.get('id', '?')}"
+        print(
+            f"== {m.get('id', '')}  assistant  agent={m.get('agent', '?')}  "
+            f"model={model_str}  finish={m.get('finish', '-')}  {created}"
+        )
+        if m.get("cost") is not None:
+            tokens = m.get("tokens") or {}
+            print(
+                f"   cost=${_as_float(m.get('cost')):.4f}  "
+                f"tokens in={tokens.get('input', 0)} out={tokens.get('output', 0)}"
+            )
+        for part in m.get("content") or []:
+            ptype = part.get("type")
+            if ptype in ("text", "reasoning"):
+                print(f"   {ptype.upper()}:")
+                _print_text(
+                    str(part.get("text") or ""), full=full, limit=limit, indent="   "
+                )
+            elif ptype == "tool":
+                state = part.get("state") or {}
+                inp = state.get("input") or part.get("input") or {}
+                inp_str = json.dumps(inp)
+                if not full:
+                    inp_str = _truncate(inp_str, 200)
+                print(
+                    f"   TOOL {part.get('name', '?')}  status={state.get('status', '?')}  "
+                    f"input={inp_str}"
+                )
+        err = m.get("error")
+        if isinstance(err, dict):
+            _print_error(err, full=full, limit=limit)
+        return
+    # idle / system / anything else
+    print(f"== {m.get('id', '')}  {mtype}  outcome={m.get('outcome', '-')}  {created}")
+    err = m.get("error")
+    if isinstance(err, dict):
+        _print_error(err, full=full, limit=limit)
+
+
+def _parse_range(spec: str, total: int) -> tuple[int, int]:
+    """Parse a ``start:end`` range into 0-based slice bounds over ``total`` items.
+
+    1-based and inclusive on both ends; an empty side means first/last
+    (``":5"`` = first 5, ``"3:"`` = from the 3rd to the end, ``":"`` = all).
+    Out-of-bounds values are clamped.
+    """
+    lo_s, _, hi_s = spec.partition(":")
+    if ":" not in spec or spec.count(":") != 1:
+        raise ConfigError(f"--range must be 'start:end' (each side optional), got {spec!r}")
+    try:
+        lo = 0 if lo_s.strip() == "" else int(lo_s) - 1  # 1-based -> 0-based
+        hi = total if hi_s.strip() == "" else int(hi_s)
+    except ValueError:
+        raise ConfigError(
+            f"--range parts must be integers or empty, got {spec!r}"
+        ) from None
+    if (lo_s.strip() and lo < 0) or (hi_s.strip() and hi < 1):
+        raise ConfigError(f"--range is 1-based (start >= 1, end >= 1), got {spec!r}")
+    lo = max(0, min(lo, total))
+    hi = max(lo, min(hi, total))
+    return lo, hi
+
+
+def messages(
+    r: Runner,
+    sid: str,
+    *,
+    as_json: bool = False,
+    full: bool = False,
+    msg_range: str | None = None,
+) -> None:
+    """Print one session's metadata plus its conversation, oldest first."""
+    with proxy_up(r):
+        meta = session_meta(r, sid)
+        msgs = all_messages(r, sid)
+    if r.cfg.dry_run:
+        return
+    if as_json:
+        print(json.dumps({"session": meta, "messages": msgs}, indent=2))
+        return
+    _print_session_header(meta)
+    chrono = list(reversed(msgs))  # API order is newest-first
+    total = len(chrono)
+    if msg_range is not None:
+        lo, hi = _parse_range(msg_range, total)
+        chrono = chrono[lo:hi]
+    print(f"-- {len(chrono)} of {total} messages (oldest first; --range start:end, --full) --")
+    limit = 10**9 if full else DEFAULT_TEXT_LIMIT
+    for m in chrono:
+        _print_message(m, full=full, limit=limit)

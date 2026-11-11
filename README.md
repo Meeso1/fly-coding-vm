@@ -163,6 +163,8 @@ vibectl connect           # start fly proxy + local `opencode --server`; keeps t
 vibectl connect --web     # open the web UI instead (Ctrl-C stops the proxy); alias: vibectl proxy
 vibectl prompt "..."      # create a session + POST /api/session/{id}/prompt through the proxy
 vibectl sessions          # GET /api/session (per-session cost column; --json for raw output)
+vibectl messages <sid>    # one session's metadata + full conversation, oldest first
+                          #   (--json raw, --full no truncation, --range start:end)
 vibectl metrics           # show per-VM-run LLM cost from /data/state/metrics.jsonl
 vibectl deploy            # fly deploy -a $FLY_APP (rerunnable any time)
 ```
@@ -194,6 +196,7 @@ vibectl connect                # proxy + local TUI in ONE process; exiting the T
 # from another terminal (the proxy stays owned by `vibectl connect`):
 vibectl prompt "Work on owner/repo: <task> (use the start-repo-work skill)"
 vibectl sessions               # each entry has location.directory, time, cost, tokens
+vibectl messages <sid>         # inspect one session's conversation, e.g. a failed worker
 vibectl metrics                # per-VM-run LLM cost (start/stop, reason, total, per-session)
 vibectl status
 vibectl logs                   # or: vibectl logs --watcher

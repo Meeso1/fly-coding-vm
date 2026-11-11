@@ -11,7 +11,7 @@ import sys
 import webbrowser
 
 from . import __version__
-from .api import prompt, sessions
+from .api import messages, prompt, sessions
 from .config import ConfigError, load
 from .fly import Runner, proxy_up, resolve_port
 from .log import ActivityLog
@@ -19,7 +19,7 @@ from .metrics import show_metrics
 from .pin import connect_pin
 from .provision import deploy_from, init as init_cmd
 
-_PASSWORD_COMMANDS = frozenset({"connect", "proxy", "prompt", "sessions"})
+_PASSWORD_COMMANDS = frozenset({"connect", "proxy", "prompt", "sessions", "messages"})
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -88,6 +88,22 @@ def _parser() -> argparse.ArgumentParser:
         "sessions", help="list sessions with per-session cost (GET /api/session)"
     )
     p_sessions.add_argument("--json", action="store_true", help="print raw JSON")
+    p_msgs = sub.add_parser(
+        "messages",
+        help="show one session's metadata + full conversation, oldest first "
+        "(GET /api/session/{id} + cursor-paginated /api/session/{id}/message)",
+    )
+    p_msgs.add_argument("sid", help="session id (ses_...) — see `vibectl sessions`")
+    p_msgs.add_argument("--json", action="store_true", help="print raw JSON (session + messages)")
+    p_msgs.add_argument("--full", action="store_true", help="do not truncate message text")
+    p_msgs.add_argument(
+        "--range",
+        dest="msg_range",
+        default=None,
+        metavar="start:end",
+        help="show only messages start:end of the oldest-first list "
+        "(1-based, inclusive; an empty side means first/last, e.g. --range 3: or --range :10)",
+    )
     sub.add_parser(
         "metrics",
         help="show per-VM-run LLM cost from /data/state/metrics.jsonl",
@@ -172,6 +188,9 @@ def _dispatch(args: argparse.Namespace, r: Runner) -> int:
         return 0
     if cmd == "sessions":
         sessions(r, as_json=args.json)
+        return 0
+    if cmd == "messages":
+        messages(r, args.sid, as_json=args.json, full=args.full, msg_range=args.msg_range)
         return 0
     if cmd == "metrics":
         show_metrics(r)
