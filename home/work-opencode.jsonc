@@ -1,0 +1,18 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Worker-clone override, installed at /root/work/.opencode/opencode.jsonc
+  // (see Dockerfile). Every discovered `.opencode` config overrides every
+  // direct `opencode.json(c)`, so this file beats a repo's own root
+  // opencode.jsonc. It exists because the rootfs (incl. /root/work) is wiped
+  // when the VM stops: a repo that denies shell `git push` in its direct
+  // config (e.g. anaboliq) would strand all unpushed work. Only the push
+  // allow is added — all other repo rules (deny `git remote
+  // remove/rm/rename/set-url`, ask `.zed/*`, ...) still apply, because rules
+  // combine last-match-wins in precedence order and no later rule matches
+  // them. A repo-level `policies` hard-deny would still win (policies are
+  // deny-only and outrank permissions); the start-repo-work skill pre-flight
+  // check catches that case.
+  "permissions": [
+    { "action": "shell", "resource": "*git*push*", "effect": "allow" }
+  ]
+}

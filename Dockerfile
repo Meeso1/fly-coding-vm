@@ -41,5 +41,12 @@ COPY skills /root/.config/opencode/skills
 COPY home/AGENTS.md /root/AGENTS.md
 COPY home/opencode.jsonc /root/.config/opencode/opencode.jsonc
 
+# VM-level `.opencode` override for worker clones. Every discovered `.opencode`
+# config overrides every direct `opencode.json(c)`, so /root/work/.opencode/
+# wins over a repo's own root opencode.jsonc — allowing shell `git push` even
+# in repos that deny it there (unpushed work is lost when the rootfs is wiped
+# on stop). Baked into the image because the rootfs is wiped on stop.
+COPY home/work-opencode.jsonc /root/work/.opencode/opencode.jsonc
+
 WORKDIR /root
 CMD ["/usr/local/bin/entrypoint.sh"]

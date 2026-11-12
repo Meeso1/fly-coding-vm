@@ -31,7 +31,14 @@ commands; one checkout can manage several VMs (one `<app>.env` per instance,
   work, the agent uses the **start-repo-work** skill, which runs
   `vm-tools start-work <owner/repo>` (clones into `/root/work/<repo>`) and then
   creates a **new session rooted at the repo** (`location.directory`), so the
-  repo's own `AGENTS.md` / `.opencode/skills` apply. The global session stays in
+  repo's own `AGENTS.md` / `.opencode/skills` apply. Before forwarding the task
+  it pre-flight-checks (`POST /api/session/{id}/permission`) that the repo's
+  OpenCode permissions allow `git commit` + `git push` — if not, the session is
+  deleted again and the user is told. The image also ships
+  `/root/work/.opencode/opencode.jsonc` allowing shell `git push`, which
+  overrides any repo-level *direct* `opencode.jsonc` push-deny (`.opencode`
+  configs win over direct ones) so unpushed work is never stranded. The global
+  session stays in
   `$HOME` as the entrypoint. Idle detection looks at *all* sessions, so several
   repo sessions can run in parallel; the VM stops only when everything is
   idle. Rootfs is wiped on stop, so repos are *not* kept on the volume —
@@ -219,7 +226,10 @@ in `/data/state/metrics.jsonl` (read it with `vibectl metrics`).
    **delegation** step, not where the work happens. It is the **only** session
    allowed to use that skill: `vm-tools start-work owner/repo` clones into
    `/root/work/<repo>`, then it creates a NEW **worker** session with
-   `location.directory = /root/work/<repo>`, marks it (title `<repo> (worker)`),
+   `location.directory = /root/work/<repo>`, marks it (title `<repo> (worker)`), pre-flight-checks via
+    `POST /api/session/{id}/permission` that the repo's permissions allow shell
+    `git commit`/`git push` (if not: the session is deleted again and the user
+    is informed — no task is forwarded),
    attaches a persistent `worker-no-delegate` instruction entry forbidding
    `start-repo-work` in worker sessions, and forwards the task prompt
    (`POST /api/session/{id}/prompt` with `{"text": ...}` that states the worker
