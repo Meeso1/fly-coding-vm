@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
+from . import ui
 from .fly import Runner
 
 METRICS_PATH = "/data/state/metrics.jsonl"
@@ -31,6 +32,7 @@ def show_metrics(r: Runner) -> None:
     raw = r.machine_exec(["cat", METRICS_PATH], capture=True)
     if r.cfg.dry_run:
         return  # machine_exec already printed the fly equivalent
+    ui.settle()
     records: list[dict] = []
     for line in str(raw).splitlines():
         line = line.strip()

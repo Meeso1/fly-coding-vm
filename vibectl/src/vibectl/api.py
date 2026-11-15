@@ -9,7 +9,9 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
+from . import ui
 from .config import ConfigError
+from .errors import CommandError, diagnose_api
 from .fly import Runner, proxy_up
 
 
@@ -58,20 +60,39 @@ def request(r: Runner, method: str, path: str, *, body: dict | None = None) -> d
         "api", f"{method} {path} request body={json.dumps(body) if body is not None else ''}"
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read().decode()
-            status = resp.status
+        with ui.spinner(ui.api_label(method, path)):
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read().decode()
+                status = resp.status
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode()[:300]
+        detail = r.log.redact(exc.read().decode()[:300])
         r.log.write("api", f"{method} {path} -> HTTP {exc.code}: {detail}")
-        raise ConfigError(
-            f"OpenCode API {method} {path} -> HTTP {exc.code}: {detail}"
+        raise CommandError(
+            diagnose_api(
+                method=method,
+                path=path,
+                url=url,
+                status=exc.code,
+                detail=detail,
+                exc_reason=None,
+                app=r.cfg.app,
+                redact=r.log.redact,
+            )
         ) from exc
     except urllib.error.URLError as exc:
-        r.log.write("api", f"{method} {path} -> unreachable: {exc.reason}")
-        raise ConfigError(
-            f"OpenCode API unreachable at {url} ({exc.reason}); "
-            "is `vibectl connect` / the proxy running?"
+        reason = str(exc.reason)
+        r.log.write("api", f"{method} {path} -> unreachable: {reason}")
+        raise CommandError(
+            diagnose_api(
+                method=method,
+                path=path,
+                url=url,
+                status=None,
+                detail="",
+                exc_reason=reason,
+                app=r.cfg.app,
+                redact=r.log.redact,
+            )
         ) from exc
     r.log.write("api", f"{method} {path} -> HTTP {status} ({len(raw)} bytes): {raw[:400]}")
     return json.loads(raw) if raw.strip() else {}
@@ -98,6 +119,7 @@ def prompt(r: Runner, text: str, *, title: str, directory: str) -> str:
         sid = create_session(r, title=title, directory=directory)
         request(r, "POST", f"/api/session/{sid}/prompt", body={"text": text})
         r.log.event("prompt sent", sid=sid)
+        ui.settle()
         print(f"session: {sid}")
         return sid
 
@@ -108,6 +130,7 @@ def sessions(r: Runner, *, as_json: bool) -> None:
         data = request(r, "GET", "/api/session")
         if r.cfg.dry_run:
             return
+        ui.settle()
         rows = data.get("data") or []
         if as_json:
             print(json.dumps(rows, indent=2))
@@ -296,6 +319,7 @@ def messages(
         msgs = all_messages(r, sid)
     if r.cfg.dry_run:
         return
+    ui.settle()
     if as_json:
         print(json.dumps({"session": meta, "messages": msgs}, indent=2))
         return

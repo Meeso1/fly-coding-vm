@@ -1,4 +1,6 @@
-"""vibectl writes a redacted, additive activity log (stdout/stderr unchanged)."""
+"""Activity log + the phase-2 command log (raw output persisted, not echoed)."""
+
+import json
 
 from vibectl import cli
 from vibectl.log import ActivityLog
@@ -31,10 +33,16 @@ def test_dry_run_writes_marked_log(log_root, monkeypatch, capsys):
 
 def test_real_mode_logs_run_tag_and_exit_code(log_root, monkeypatch):
     _env(monkeypatch)
-    monkeypatch.setenv("FLY_MACHINE_ID", "m123")  # no `fly machine list` call
+    monkeypatch.setenv("FLY_MACHINE_ID", "m123")
     monkeypatch.setattr("vibectl.config.shutil.which", lambda *_a, **_k: "/usr/bin/fly")
 
     class Result:
+        # `start` first resolves machine info via `fly machine list --json`
+        # (the machine must exist before it can be started).
+        stdout = json.dumps(
+            [{"id": "m123", "name": "my-vm", "state": "stopped"}]
+        )
+        stderr = ""
         returncode = 0
 
     monkeypatch.setattr("vibectl.fly.subprocess.run", lambda *a, **k: Result())

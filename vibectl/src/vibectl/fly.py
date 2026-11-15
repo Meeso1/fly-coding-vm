@@ -7,11 +7,17 @@ import json
 import shlex
 import socket
 import subprocess
+import sys
+import threading
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import ui
+from .commandlog import CommandLog
 from .config import Config, ConfigError, require_fly
+from .errors import CommandError, diagnose_command
 from .log import ActivityLog
 
 
@@ -108,66 +114,249 @@ def resolve_port(r: Runner) -> int:
     return port
 
 
+@dataclass(frozen=True)
+class CommandResult:
+    """One executed fly command: argv, exit code, captured output and timing."""
+
+    cmd: list[str] = field(default_factory=list)
+    shown: str = ""
+    rc: int = 0
+    stdout: str = ""
+    stderr: str = ""
+    duration_s: float = 0.0
+
+
+def invoke(
+    cmd: list[str],
+    *,
+    cwd: str | None = None,
+    label: str | None = None,
+    live: bool = False,
+    renderer=None,
+    sensitive: bool = False,
+    log: ActivityLog | None = None,
+) -> CommandResult:
+    """Run a fly command, ALWAYS capturing stdout/stderr (module-level core).
+
+    This is the primitive the phase-2 adapters build on; ``Runner._invoke`` is
+    a thin delegate so behavior is identical.
+
+    ``live`` tees output line-by-line (redacted) while still capturing it.
+    ``renderer`` — an optional ``renderer(line, stream)`` callable — receives
+    every captured line (ALREADY REDACTED; stream is "stdout"/"stderr") and
+    replaces the default echo. When it is None the CURRENT behavior is kept:
+    redacted lines are written to our stdout/stderr (unless ``sensitive``).
+    Spinner labels come from ``label`` or :func:`ui.describe`. ``subprocess``
+    stays referenced in THIS module's namespace (tests patch
+    ``vibectl.fly.subprocess``).
+    """
+    redact = log.redact if log is not None else (lambda text: text)
+    shown = shlex.join(cmd)
+
+    def run_quiet() -> CommandResult:
+        started = time.monotonic()
+        proc = subprocess.run(
+            cmd, cwd=cwd, text=True, capture_output=True
+        )
+        return CommandResult(
+            cmd=cmd,
+            shown=shown,
+            rc=getattr(proc, "returncode", 0),
+            stdout=getattr(proc, "stdout", "") or "",
+            stderr=getattr(proc, "stderr", "") or "",
+            duration_s=time.monotonic() - started,
+        )
+
+    def run_live() -> CommandResult:
+        started = time.monotonic()
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=1,
+        )
+        out: list[str] = []
+        err: list[str] = []
+
+        def emit(line: str, stream: str) -> None:
+            text = redact(line)
+            if renderer is not None:
+                # Popen stream lines carry a trailing "\n"; renderers route
+                # through ui.line/print which adds its own — strip it so a
+                # rendered line is not followed by a blank line.
+                renderer(text.rstrip("\n"), stream)
+            elif not sensitive:
+                # legacy raw echo (kept for direct fly.invoke callers; the
+                # adapters never get here — they default a renderer for live)
+                target = sys.stdout if stream == "stdout" else sys.stderr
+                target.write(text)
+                target.flush()
+
+        def drain(stream, buffer: list[str], stream_name: str) -> None:
+            for line in stream:
+                buffer.append(line)
+                emit(line, stream_name)
+
+        t_out = threading.Thread(
+            target=drain, args=(proc.stdout, out, "stdout"), daemon=True
+        )
+        t_err = threading.Thread(
+            target=drain, args=(proc.stderr, err, "stderr"), daemon=True
+        )
+        t_out.start()
+        t_err.start()
+        try:
+            rc = proc.wait()
+        except KeyboardInterrupt:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            t_out.join(timeout=2)
+            t_err.join(timeout=2)
+            return CommandResult(
+                cmd=cmd,
+                shown=shown,
+                rc=130,
+                stdout="".join(out),
+                stderr="".join(err),
+                duration_s=time.monotonic() - started,
+            )
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+        return CommandResult(
+            cmd=cmd,
+            shown=shown,
+            rc=rc,
+            stdout="".join(out),
+            stderr="".join(err),
+            duration_s=time.monotonic() - started,
+        )
+
+    with ui.spinner(
+        label or ui.describe(cmd[1:]), detail=redact(shown)
+    ) as _:
+        try:
+            return run_live() if live else run_quiet()
+        except FileNotFoundError as exc:
+            return CommandResult(
+                cmd=cmd,
+                shown=shown,
+                rc=127,
+                stderr=f"fly: command not found: {exc}\n",
+            )
+        except OSError as exc:
+            return CommandResult(
+                cmd=cmd,
+                shown=shown,
+                rc=127,
+                stderr=f"fly: could not be executed: {exc}\n",
+            )
+
+
 class Runner:
-    """Runs fly commands, or just prints them in ``--dry-run`` mode."""
+    """Runs fly commands via the adapters, or just prints them in ``--dry-run``.
+
+    Output is NEVER echoed raw by default: everything flyctl prints is
+    captured and persisted to the per-command log
+    (``logs/vibectl-<app>/commands/``); a ``renderer=`` shows a vibectl-
+    formatted stream for live commands, and ``-v/--verbose`` echoes the
+    captured (redacted) output afterwards. Failures raise
+    :class:`CommandError`.
+    """
 
     def __init__(self, cfg: Config, log: ActivityLog | None = None) -> None:
         self.cfg = cfg
         # A disabled log is a no-op (e.g. a Runner built directly in a test).
         self.log = log if log is not None else ActivityLog(cfg.app, enabled=False)
+        # Best-effort full-output command log (no-op when self.log is disabled).
+        self.commandlog = CommandLog(log=self.log)
+        # The adapter bundle every command goes through (verbose = -v echo).
+        from .adapters import Adapters  # local import: adapters imports fly
+
+        self.adapters = Adapters.build(
+            self.log, verbose=ui.verbose(), dry_run=cfg.dry_run
+        )
         if cfg.password:
             self.log.add_secret(cfg.password)
 
-    def run(self, args: list[str], cwd: str | None = None) -> int:
-        """Stream a fly command to the terminal; return its exit code.
+    # --- execution core ------------------------------------------------------
 
-        ``cwd`` runs it from another directory (deploy uses a temp copy).
+    def _invoke(
+        self,
+        cmd: list[str],
+        *,
+        cwd: str | None = None,
+        label: str | None = None,
+        live: bool = False,
+    ) -> CommandResult:
+        """Run a fly command, ALWAYS capturing stdout/stderr.
+
+        Thin delegate to :func:`invoke` (kept as a method for compatibility).
         """
-        cmd = ["fly", *args]
-        shown = shlex.join(cmd)
-        if self.cfg.dry_run:
-            print("[dry-run] " + shown)
-            self.log.write("fly", f"{shown} (dry-run)")
-            return 0
-        require_fly(self.cfg.dry_run)
-        rc = subprocess.run(cmd, cwd=cwd).returncode
-        self.log.write("fly", f"{shown} -> exit {rc}")
-        return rc
+        return invoke(cmd, cwd=cwd, label=label, live=live, log=self.log)
+
+    # --- public API ---------------------------------------------------------
+
+    def run(
+        self,
+        args: list[str],
+        cwd: str | None = None,
+        *,
+        label: str | None = None,
+        live: bool = False,
+        quiet: bool = False,
+        renderer=None,
+    ) -> int:
+        """Run a fly command; return its exit code (raise on failure).
+
+        Delegates to :meth:`vibectl.adapters.CommandAdapter.execute`:
+        ``cwd`` runs it from another directory (deploy uses a temp copy);
+        ``live`` streams through ``renderer`` (default
+        ``ui.stdout_renderer``) while still capturing; nothing raw is echoed
+        unless ``-v/--verbose``. On failure a :class:`CommandError` (a
+        ConfigError subclass carrying a friendly Failure) is raised.
+        """
+        res = self.adapters.fly.execute(
+            args, cwd=cwd, label=label, live=live, renderer=renderer
+        )
+        if res.is_err:
+            raise CommandError(res.error_or_raise())
+        return res.value.rc
 
     def capture(
-        self, args: list[str], cwd: str | None = None, *, sensitive: bool = False
+        self,
+        args: list[str],
+        cwd: str | None = None,
+        *,
+        sensitive: bool = False,
+        label: str | None = None,
+        renderer=None,
     ) -> str:
         """Run a fly command capturing stdout (for JSON / password output).
 
-        ``sensitive`` suppresses logging of the command's output (used when
-        recovering ``OPENCODE_PASSWORD`` — the output is itself a secret).
+        ``sensitive`` suppresses logging AND display of the command's output
+        (used when recovering ``OPENCODE_PASSWORD`` — the output is itself a
+        secret). On failure a :class:`CommandError` is raised.
         """
-        cmd = ["fly", *args]
-        shown = shlex.join(cmd)
-        if self.cfg.dry_run:
-            print("[dry-run] " + shown)
-            self.log.write("fly", f"{shown} (dry-run)")
-            return ""
-        require_fly(self.cfg.dry_run)
-        proc = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
-        if sensitive:
-            self.log.write("fly", f"{shown} -> exit {proc.returncode} (output suppressed)")
-        else:
-            self.log.write(
-                "fly", f"{shown} -> exit {proc.returncode} output: {(proc.stdout or '')[:400]}"
-            )
-        if proc.returncode != 0:
-            raise ConfigError(
-                f"fly command failed ({proc.returncode}): {shlex.join(cmd)}\n"
-                f"{proc.stderr.strip()}"
-            )
-        return proc.stdout
+        res = self.adapters.fly.execute(
+            args, cwd=cwd, label=label, sensitive=sensitive, renderer=renderer
+        )
+        if res.is_err:
+            raise CommandError(res.error_or_raise())
+        return res.value.stdout
 
     def machine_id(self) -> str:
         """Resolve the machine id (override, else first entry of `machine list`)."""
         if self.cfg.machine_id:
             return self.cfg.machine_id
-        out = self.capture(["machine", "list", "-a", self.cfg.app, "--json"])
+        out = self.capture(
+            ["machine", "list", "-a", self.cfg.app, "--json"], label="Resolving machine id"
+        )
         if self.cfg.dry_run:
             return "<machine-id>"
         return parse_machine_id(out)
@@ -178,20 +367,28 @@ class Runner:
         *,
         capture: bool = False,
         sensitive: bool = False,
+        live: bool = False,
+        renderer=None,
     ) -> int | str:
         """Run a remote command via ``fly machine exec``.
 
         flyctl expects ONE string after ``--`` which it word-splits and runs
         WITHOUT a shell. We join argv with ``shlex.quote`` per token so it splits
         back into the same argv. For pipes/compound commands pass
-        ``sh -c '...'`` as the remote command.
+        ``sh -c '...'`` as the remote command. ``renderer`` formats the live
+        stream (default ``ui.exec_renderer`` at the call site).
         """
         mid = self.machine_id()
         cmd_str = " ".join(shlex.quote(a) for a in remote_cmd)
         args = ["machine", "exec", mid, "-a", self.cfg.app, "--", cmd_str]
         if capture:
-            return self.capture(args, sensitive=sensitive).strip()
-        return self.run(args)
+            return self.capture(
+                args, sensitive=sensitive, label="Running remote command",
+                renderer=renderer,
+            ).strip()
+        return self.run(
+            args, label="Running remote command", live=live, renderer=renderer
+        )
 
 
 @contextlib.contextmanager
@@ -219,13 +416,35 @@ def proxy_up(r: Runner) -> Iterator[None]:
         return
 
     require_fly(False)
-    proc = subprocess.Popen(cmd)
+    # stdout dropped; stderr piped into a daemon drain thread so a chatty
+    # proxy can never block on a full pipe (kept to include in the diagnosis
+    # if the port never opens).
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, bufsize=1
+    )
+    proxy_err: list[str] = []
+
+    def _drain() -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            proxy_err.append(line)
+
+    threading.Thread(target=_drain, daemon=True).start()
     r.log.event("proxy start", port=port, pid=proc.pid)
     try:
-        if not wait_for_port(port, proc):
-            raise ConfigError(
-                f"fly proxy did not open 127.0.0.1:{port} in time; "
-                "check `fly doctor` / WireGuard."
+        with ui.spinner(f"Opening fly proxy on 127.0.0.1:{port}…"):
+            ok = wait_for_port(port, proc)
+        if not ok:
+            raise CommandError(
+                diagnose_command(
+                    cmd=cmd,
+                    rc=proc.poll() if proc.poll() is not None else 1,
+                    stdout="",
+                    stderr="".join(proxy_err)
+                    + f"fly proxy did not open 127.0.0.1:{port} in time\n",
+                    app=r.cfg.app,
+                    redact=r.log.redact,
+                )
             )
         yield
     finally:

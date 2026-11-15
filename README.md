@@ -156,13 +156,18 @@ export OPENCODE_PASSWORD="..."      # recover with: vibectl password
 | `OPENCODE_PASSWORD` | connect / prompt / sessions | — | Basic auth + passed to `opencode --server`; if missing, run `vibectl password` |
 
 Commands — add `--dry-run` **before** the command to print the `fly`/`curl`
-equivalents instead of running them (works without flyctl or a live app):
+equivalents instead of running them (works without flyctl or a live app);
+add `-v`/`--verbose` to also echo the raw (redacted) output of the invoked
+commands (by default it is only persisted, see below); add `--plain` to
+disable Rich colors/spinners (also via `NO_COLOR` or `VIBECTL_PLAIN`):
 
 ```bash
 vibectl start             # start the machine + wait until started (id auto-resolved)
 vibectl stop              # stop the machine
-vibectl status            # fly machine status
-vibectl logs              # fly logs -a $FLY_APP
+vibectl status            # ONE line: "<app> (<vm name> <id>): <state>" (--json for scripting)
+vibectl config            # VM configuration table: guest/mounts/image/restart policy (--json)
+vibectl events            # VM event log (--range start:end, --lines N, --json)
+vibectl logs              # fly logs -a $FLY_APP (streamed through a vibectl renderer)
 vibectl logs --watcher    # tail -n 100 /data/logs/watcher.log via fly machine exec
 vibectl exec -- <cmd>     # run one remote command (single string after --, NO shell)
 vibectl password          # recover OPENCODE_PASSWORD from /data/state/opencode_password
@@ -176,6 +181,45 @@ vibectl metrics           # show per-VM-run LLM cost from /data/state/metrics.js
 vibectl deploy            # fly deploy -a $FLY_APP (rerunnable any time)
 ```
 
+**`status`/`config`/`events` read structured data** (from `fly machine list
+-a $FLY_APP --json`) — never a parse of `fly machine status` text:
+
+- `status` prints exactly one line, colored: **on** (green) = running and
+  healthy, **off** (red) = stopped, **yellow** = up-but-degraded or
+  transitional (the concrete reason: `starting`, `host unreachable`,
+  `cordoned`, …), **missing** (gray) = destroyed / no such app or machine.
+  `--json` prints one JSON object.
+- `config` shows the VM configuration (app, name/id, region, state, image,
+  cpu kind/cpus/memory, mounts, private IP, process group, restart policy,
+  created/updated) — but **no** events (those moved to `events`).
+- `events` shows the machine event log (time, state, event, source, and
+  `exit_code`/`requested_stop`/`oom_killed` info) with range filtering:
+  `--range start:end` (1-based inclusive, empty side = first/last — same
+  semantics as `vibectl messages --range`), `--lines N` (the most recent N),
+  `--json`.
+
+**Output model:** invoked commands' raw stdout/stderr is always captured and
+persisted (redacted) to `logs/vibectl-<app>/commands/*.log` — it is **not**
+echoed by default. Streaming commands (`logs`, `logs --watcher`, `exec`,
+`deploy`) print a **vibectl-formatted** stream (a middle layer colors and
+prefixes the lines — the raw flyctl output is never propagated as-is);
+`-v`/`--verbose` additionally echoes the raw (redacted) captured output and
+the command-log path. Command data stays on stdout (`--json` is pure JSON);
+interactive runs show a SINGLE updating status line on stderr (spinner +
+current step) which is replaced by the command's final result — intermediate
+steps update it in place and leave no lines behind. `--plain` (or
+`NO_COLOR`/`VIBECTL_PLAIN`/non-TTY) disables the Rich decoration; errors
+always print, just without ANSI.
+
+**Fail fast, per command:** each command checks its preconditions before
+doing anything (e.g. `exec`/`password`/`metrics` need a *running* VM,
+`connect` also needs the password, `start`/`stop` need an existing machine —
+`status` degrades to a gray `missing` line instead). When one fails, the
+error is a short **command-specific** line (`✗ vibectl <command>: <what to
+do>` — e.g. a stopped VM suggests `vibectl start` *and re-running that
+command*), plus the likely cause, a fix hint and the persisted full-output
+path; the underlying flyctl text is never the headline.
+
 `vibectl exec -- ...` joins your argv into the single string `fly machine exec`
 expects after `--` (it word-splits it and runs it **without a shell**). For
 pipes/compound commands wrap it: `vibectl exec -- sh -c 'tail -n 100
@@ -188,8 +232,12 @@ Every command appends a timestamped, secret-redacted line to
 `logs/vibectl-<app>.log` in the invoking folder (next to `<app>.env`/
 `<app>.port`): fly commands, OpenCode API calls, exit codes and events (proxy,
 machine start/stop, deploy, session created, errors). `--dry-run` is logged too,
-tagged `[DRY]`. Stdout/stderr are unchanged. Set `VIBECTL_LOG_DIR` to relocate
-the `logs/` dir.
+tagged `[DRY]`. The **full** captured stdout/stderr of every invoked command
+is additionally persisted (redacted, mode 0600) under
+`logs/vibectl-<app>/commands/` — pointed at from the activity log and by
+error messages (`full output: <path>`). `sensitive` commands (`vibectl
+password`, `fly secrets set`) never persist their output or argv secrets.
+Set `VIBECTL_LOG_DIR` to relocate the `logs/` dir.
 
 ## Daily usage
 

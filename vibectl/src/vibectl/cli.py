@@ -4,20 +4,14 @@ from __future__ import annotations
 
 import argparse
 import os
-import shlex
-import signal
-import subprocess
 import sys
-import webbrowser
 
-from . import __version__
-from .api import messages, prompt, sessions
+from . import __version__, commands, ui
 from .config import ConfigError, load
-from .fly import Runner, proxy_up, resolve_port
+from .errors import CommandError
+from .fly import Runner
 from .log import ActivityLog
-from .metrics import show_metrics
-from .pin import connect_pin
-from .provision import deploy_from, init as init_cmd
+from .provision import init as init_cmd
 
 _PASSWORD_COMMANDS = frozenset({"connect", "proxy", "prompt", "sessions", "messages"})
 
@@ -32,6 +26,18 @@ def _parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="print the fly/curl commands instead of running them (no fly/network needed)",
+    )
+    parser.add_argument(
+        "--plain",
+        action="store_true",
+        help="disable Rich spinners/colors; plain output (also via NO_COLOR / VIBECTL_PLAIN)",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="also echo the raw (redacted) output of invoked commands "
+        "(by default it is only persisted to logs/vibectl-<app>/commands/)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -67,7 +73,32 @@ def _parser() -> argparse.ArgumentParser:
 
     sub.add_parser("start", help="start the machine + wait until started")
     sub.add_parser("stop", help="stop the machine")
-    sub.add_parser("status", help="fly machine status")
+    p_status = sub.add_parser(
+        "status", help="ONE line: app (vm name id): on/off/degraded/missing"
+    )
+    p_status.add_argument("--json", action="store_true", help="print a JSON object")
+    p_config = sub.add_parser(
+        "config",
+        help="VM configuration (guest, mounts, image, ...; NO events)",
+    )
+    p_config.add_argument(
+        "--json", action="store_true", help="print raw machine JSON"
+    )
+    p_events = sub.add_parser(
+        "events", help="VM event log (NO config dump)"
+    )
+    p_events.add_argument(
+        "--range",
+        dest="event_range",
+        default=None,
+        metavar="start:end",
+        help="show only events start:end (1-based, inclusive, newest-first as "
+        "returned; an empty side means first/last, e.g. --range 3: or --range :10)",
+    )
+    p_events.add_argument(
+        "--lines", type=int, default=None, help="show only the most recent N events"
+    )
+    p_events.add_argument("--json", action="store_true", help="print raw JSON")
     p_logs = sub.add_parser("logs", help="fly logs (or --watcher for watcher.log)")
     p_logs.add_argument("--watcher", action="store_true", help="tail watcher.log via fly machine exec")
     p_logs.add_argument("--lines", type=int, default=100)
@@ -112,97 +143,47 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _connect(args: argparse.Namespace, r: Runner) -> int:
-    url = f"http://127.0.0.1:{resolve_port(r)}"
-    r.log.event("connect", web=bool(args.web))
-    # The connect pin keeps the idle watcher from stopping the VM while a
-    # client is attached; proxy_up owns the fly proxy child.
-    with connect_pin(r), proxy_up(r):
-        if args.web:
-            print(f"Web UI: {url}  (password = $OPENCODE_PASSWORD); Ctrl-C stops the proxy")
-            if r.cfg.dry_run:
-                print(f"[dry-run] (would open {url} in a browser and hold the proxy)")
-            else:
-                webbrowser.open(url)
-                try:
-                    signal.pause()
-                except KeyboardInterrupt:
-                    pass
-        else:
-            oc_cmd = ["opencode", "--server", url]
-            if r.cfg.dry_run:
-                print("[dry-run] OPENCODE_PASSWORD=$OPENCODE_PASSWORD " + shlex.join(oc_cmd))
-            else:
-                env = {**os.environ, "OPENCODE_PASSWORD": r.cfg.password or ""}
-                subprocess.run(oc_cmd, env=env, check=False)
-    # leaving the context removes the pin and terminates the proxy child
-    return 0
-
-
-def _dispatch(args: argparse.Namespace, r: Runner) -> int:
+def _dispatch(args: argparse.Namespace, r) -> int:
+    """Delegate to the structured command implementations (commands.py)."""
     cmd = args.command
     if cmd == "init":
         return init_cmd(r, args)
     if cmd == "start":
-        mid = r.machine_id()
-        r.log.event("machine start", mid=mid)
-        rc = r.run(["machine", "start", mid, "-a", r.cfg.app])
-        if rc != 0:
-            return rc
-        return r.run(["machine", "wait", mid, "-a", r.cfg.app, "--state", "started"])
+        return commands.cmd_start(args, r)
     if cmd == "stop":
-        mid = r.machine_id()
-        r.log.event("machine stop", mid=mid)
-        return r.run(["machine", "stop", mid, "-a", r.cfg.app])
+        return commands.cmd_stop(args, r)
     if cmd == "status":
-        mid = r.machine_id()
-        print(f"app={r.cfg.app} machine={mid}", file=sys.stderr)
-        return r.run(["machine", "status", mid, "-a", r.cfg.app])
+        return commands.cmd_status(args, r)
+    if cmd == "config":
+        return commands.cmd_config(args, r)
+    if cmd == "events":
+        return commands.cmd_events(args, r)
     if cmd == "logs":
-        if args.watcher:
-            return int(
-                r.machine_exec(["tail", "-n", str(args.lines), "/data/logs/watcher.log"])
-            )
-        return r.run(["logs", "-a", r.cfg.app])
+        return commands.cmd_logs(args, r)
     if cmd == "exec":
-        remote = list(args.cmd)
-        if remote and remote[0] == "--":
-            remote = remote[1:]
-        if not remote:
-            raise ConfigError(
-                "usage: vibectl exec -- <command> [args...]  (ONE string after --, no shell)"
-            )
-        return int(r.machine_exec(remote))
+        return commands.cmd_exec(args, r)
     if cmd == "password":
-        # The recovered value is itself a secret: do not log the output.
-        out = r.machine_exec(
-            ["cat", "/data/state/opencode_password"], capture=True, sensitive=True
-        )
-        if not r.cfg.dry_run:
-            print(out)
-        return 0
+        return commands.cmd_password(args, r)
     if cmd in ("connect", "proxy"):
-        return _connect(args, r)
+        return commands.cmd_connect(args, r)
     if cmd == "prompt":
-        prompt(r, args.text, title=args.title, directory=args.directory)
-        return 0
+        return commands.cmd_prompt(args, r)
     if cmd == "sessions":
-        sessions(r, as_json=args.json)
-        return 0
+        return commands.cmd_sessions(args, r)
     if cmd == "messages":
-        messages(r, args.sid, as_json=args.json, full=args.full, msg_range=args.msg_range)
-        return 0
+        return commands.cmd_messages(args, r)
     if cmd == "metrics":
-        show_metrics(r)
-        return 0
+        return commands.cmd_metrics(args, r)
     if cmd == "deploy":
-        return deploy_from(r, r.cfg.region)
+        return commands.cmd_deploy(args, r)
     return 2
 
 
 def main(argv: list[str] | None = None) -> int:
     """Parse args, load env-only config, dispatch; return the process exit code."""
     args = _parser().parse_args(argv)
+    ui.set_plain(bool(args.plain))
+    ui.set_verbose(bool(args.verbose))
     app = args.app if args.command == "init" else (os.environ.get("FLY_APP") or "unknown")
     log = ActivityLog(app=app, dry_run=args.dry_run)
     raw_argv = argv if argv is not None else sys.argv[1:]
@@ -216,13 +197,29 @@ def main(argv: list[str] | None = None) -> int:
             app=args.app if args.command == "init" else None,
         )
         r = Runner(cfg, log=log)
-        rc = _dispatch(args, r)
+        # one shared updating status line per command (replaced by the final
+        # output); disabled for --dry-run so its prints stay byte-clean
+        with ui.job(f"vibectl {args.command}", enabled=not args.dry_run):
+            rc = _dispatch(args, r)
         log.event("exit", rc=rc)
+        return rc
+    except CommandError as exc:
+        log.event("error", message=str(exc))
+        # short, COMMAND-SPECIFIC error (never the raw flyctl text as the
+        # headline); the full output stays in the persisted command log
+        ui.command_error(args.command, exc.failure)
+        # keep flyctl's real rc when it is a valid exit code; HTTP statuses
+        # (401/404/429/…) from the API path would be truncated by the shell
+        rc = exc.rc if 0 < exc.rc < 126 else 2
         return rc
     except ConfigError as exc:
         log.event("error", message=str(exc))
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        log.event("error", message="interrupted")
+        ui.warn("aborted")
+        return 130
 
 
 if __name__ == "__main__":

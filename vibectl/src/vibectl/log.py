@@ -86,6 +86,11 @@ class ActivityLog:
         )
         self._secrets = _env_secrets()
 
+    @property
+    def enabled(self) -> bool:
+        """True when this log actually writes (False = no-op instance)."""
+        return self._enabled
+
     def add_secret(self, value: str | None) -> None:
         if value and len(value) >= 4:
             self._secrets.add(value)

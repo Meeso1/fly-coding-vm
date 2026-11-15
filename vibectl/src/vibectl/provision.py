@@ -48,6 +48,7 @@ import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 
+from . import ui
 from .config import ConfigError, require_fly
 from .fly import Runner
 
@@ -142,6 +143,9 @@ def deploy_from(r: Runner, region: str | None) -> int:
     the *copy's* fly.toml only; passing None deploys with the checkout's
     ``primary_region`` default. The temp dir is removed afterwards. Re-runnable:
     each call builds a fresh image and updates the running machine to it.
+
+    The build/release stream goes through ``ui.deploy_renderer`` (vibectl's
+    middle layer) — never a raw passthrough.
     """
     r.log.event("deploy start", app=r.cfg.app, region=region)
     if r.cfg.dry_run:
@@ -153,7 +157,7 @@ def deploy_from(r: Runner, region: str | None) -> int:
             )
         print("note: fly deploy starts the machine; run `vibectl stop` if idle.",
               file=sys.stderr)
-        rc = r.run(["deploy", "-a", r.cfg.app])
+        rc = r.run(["deploy", "-a", r.cfg.app], label="Deploying image")
     else:
         require_fly(False)
         with _temp_deploy_dir() as work:
@@ -163,8 +167,16 @@ def deploy_from(r: Runner, region: str | None) -> int:
                 print(f'deploying from a temp copy: fly.toml primary_region = "{region}" ')
             print("note: fly deploy starts the machine; run `vibectl stop` if idle.",
                   file=sys.stderr)
-            rc = r.run(["deploy", "-a", r.cfg.app], cwd=str(work))
+            rc = r.run(
+                ["deploy", "-a", r.cfg.app],
+                cwd=str(work),
+                label="Deploying image",
+                live=True,
+                renderer=ui.deploy_renderer,
+            )
     r.log.event("deploy result", rc=rc)
+    if rc == 0:
+        ui.line(f"deployed {r.cfg.app}", style="green")
     return rc
 
 
@@ -285,9 +297,9 @@ def _credential_pairs(args: Args) -> dict[str, str]:
     return pairs
 
 
-def _run(r: Runner, cmd: list[str]) -> None:
+def _run(r: Runner, cmd: list[str], label: str | None = None) -> None:
     """Run one fly step, stopping init with a clear error on failure."""
-    rc = r.run(cmd)
+    rc = r.run(cmd, label=label)
     if rc != 0:
         name = cmd[0] if len(cmd) < 2 else f"{cmd[0]} {cmd[1]}"
         raise ConfigError(f"`{name}` failed with exit {rc} — resolve it and rerun init")
@@ -313,10 +325,14 @@ def init(r: Runner, args: Args) -> int:
     ]
 
     if dry:
-        _run(r, ["apps", "create", cfg.app])
-        _run(r, vol_cmd)
+        _run(r, ["apps", "create", cfg.app], label=f"Creating app '{cfg.app}'")
+        _run(r, vol_cmd, label="Creating data volume")
         pairs = {n: "$" + n for n in SECRET_NAMES}  # placeholders, never real values
-        _run(r, ["secrets", "set", "-a", cfg.app] + [f"{k}={v}" for k, v in pairs.items()])
+        _run(
+            r,
+            ["secrets", "set", "-a", cfg.app] + [f"{k}={v}" for k, v in pairs.items()],
+            label="Setting secrets",
+        )
         print(
             f"[dry-run] (would write {env_file}: FLY_APP={cfg.app}, "
             f"FLY_REGION={region} and a generated OPENCODE_PASSWORD, mode 0600; "
@@ -332,18 +348,24 @@ def init(r: Runner, args: Args) -> int:
     # call has been made when it happens.
     reserve_env_file(env_file, cfg.app, region)
     try:
-        _run(r, ["apps", "create", cfg.app])
-        _run(r, vol_cmd)
+        _run(r, ["apps", "create", cfg.app], label=f"Creating app '{cfg.app}'")
+        _run(r, vol_cmd, label="Creating data volume")
         pairs = {"OPENCODE_PASSWORD": password, **_credential_pairs(args)}
-        _run(r, ["secrets", "set", "-a", cfg.app] + [f"{k}={v}" for k, v in pairs.items()])
+        _run(
+            r,
+            ["secrets", "set", "-a", cfg.app] + [f"{k}={v}" for k, v in pairs.items()],
+            label="Setting secrets",
+        )
     except ConfigError:
         discard_env_file(env_file)  # failed login must not block the retry
         raise
     finalize_env_file(env_file, cfg.app, password, region)
+    ui.settle()
     print(f"finalized {env_file} (0600): source it before other vibectl commands:\n"
           f"  source {env_file}")
 
     if args.deploy:
         return deploy_from(r, region)  # deploy failure KEEPS the file: app+secrets exist
+    ui.success(f"init complete: {cfg.app}")
     print("next: `vibectl deploy`")
     return 0

@@ -3,7 +3,7 @@ name = "vibectl"
 version = "0.1.0"
 description = "Set up and control a Fly.io coding VM from the machine running flyctl"
 requires-python = ">=3.11"
-dependencies = []                      # stdlib only: argparse, subprocess, urllib
+dependencies = ["rich>=13.9"]
 
 [project.scripts]
 vibectl = "vibectl.cli:main"

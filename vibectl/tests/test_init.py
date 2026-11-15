@@ -31,7 +31,7 @@ class FakeRunner(Runner):
         self.calls: list[list[str]] = []
         self.cwds: list[str | None] = []
 
-    def run(self, args: list[str], cwd: str | None = None) -> int:
+    def run(self, args: list[str], cwd: str | None = None, **kwargs) -> int:
         print("[dry-run] " + " ".join(args))
         self.calls.append(args)
         self.cwds.append(cwd)
@@ -176,7 +176,7 @@ def test_env_file_reserved_all_commented_then_removed_on_failure(repo):
     r = FakeRunner(dry_run=False)
     snapshots: list[str] = []
 
-    def failing_run(args: list[str], cwd: str | None = None) -> int:
+    def failing_run(args: list[str], cwd: str | None = None, **kwargs) -> int:
         if args[:2] == ["apps", "create"]:  # first fly step, right after reserve
             snapshots.append((repo / "my-vm.env").read_text())
             return 1
@@ -317,7 +317,7 @@ def test_failed_deploy_keeps_finalized_env_file(repo):
     make_deploy_files(repo)
     r = FakeRunner(dry_run=False)
 
-    def failing_deploy(args: list[str], cwd: str | None = None) -> int:
+    def failing_deploy(args: list[str], cwd: str | None = None, **kwargs) -> int:
         r.calls.append(args)
         return 1 if args[0] == "deploy" else 0
 
