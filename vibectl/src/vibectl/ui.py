@@ -10,7 +10,9 @@ Everything here is gated by :func:`interactive`: in plain mode (not a TTY,
 ``NO_COLOR``/``VIBECTL_PLAIN``/``CI``, ``TERM=dumb``, or the ``--plain`` flag)
 spinners are no-ops and status lines are silent or plain, so piped/``--json``
 output stays byte-clean. Errors are the exception: :func:`render_error` ALWAYS
-renders (to stderr), just without ANSI in plain mode.
+renders (to stderr), just without ANSI in plain mode. Only the foreground
+(command/main) thread may write decoration: background/daemon threads are
+silent so they cannot corrupt a running TUI (see :func:`foreground`).
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -62,6 +65,24 @@ def interactive() -> bool:
         return False
 
 
+def foreground() -> bool:
+    """True only for the thread that owns the terminal (the command thread).
+
+    All status/decoration writes go through this module's globals, which are
+    not thread-safe, and they draw on the single stderr status line. Daemon
+    threads (notably the ``connect_pin`` refresher) run while a full-screen TUI
+    owns the terminal; letting them create/update the spinner line corrupts the
+    display. Console decoration is therefore restricted to the main thread:
+    background work must stay silent and log through :class:`ActivityLog`.
+
+    Public so other modules (e.g. the adapters' verbose echo) can honour the
+    same invariant. Live-stream renderers run on drone threads but go through
+    :func:`line`, which is intentionally NOT gated — that output is the
+    foreground command's streamed result, not status decoration.
+    """
+    return threading.current_thread() is threading.main_thread()
+
+
 def _spinner_text(label: str, detail: str | None = None) -> str:
     """The markup shown on the (single) status line for a running step."""
     return f"[bold cyan]{label}…[/]" if not detail else (
@@ -84,6 +105,8 @@ def settle() -> None:
     line (e.g. `init --deploy`). No-op in plain mode / when no line is up.
     """
     global _job
+    if not foreground():
+        return
     if _job is not None:
         try:
             _job.stop()
@@ -128,7 +151,10 @@ def spinner(label: str, *, detail: str | None = None) -> Iterator[None] | object
     Inside a :func:`job` this just updates the SHARED status line (no
     independent spinner — the line persists across steps); inside a
     disabled job (dry-run / verbose / plain) it is a silent no-op.
+    Background threads always get a no-op (see :func:`foreground`).
     """
+    if not foreground():
+        return _NullSpinner()
     if _job_active:
         if _job_enabled:
             _ensure_job()
@@ -152,6 +178,8 @@ class _NullSpinner:
 
 def success(msg: str) -> None:
     """Final-result line (interactive): settles the status line first."""
+    if not foreground():
+        return
     settle()
     if interactive():
         status_console.print(f"[green]✓[/] {msg}")
@@ -159,6 +187,8 @@ def success(msg: str) -> None:
 
 def step(msg: str) -> None:
     """Update the shared status line; leaves NO permanent line."""
+    if not foreground():
+        return
     if _job_active:
         if _job_enabled:
             _ensure_job()
@@ -170,6 +200,8 @@ def step(msg: str) -> None:
 
 
 def warn(msg: str) -> None:
+    if not foreground():
+        return
     settle()  # clear the live line before printing the warning
     if interactive():
         status_console.print(f"[yellow]⚠ {msg}[/]")
@@ -188,6 +220,8 @@ def command_output(
     means the lines were echoed as they arrived — nothing more to print.
     Empty parts are skipped.
     """
+    if not foreground():
+        return
     settle()  # final data replaces the live status line
     if already_streamed:
         return
@@ -200,7 +234,13 @@ def command_output(
 
 
 def render_error(diagnosis) -> None:  # Diagnosis (avoid a circular import)
-    """Render a Diagnosis to stderr — ALWAYS (errors must never vanish)."""
+    """Render a Diagnosis to stderr — ALWAYS (errors must never vanish).
+
+    Background threads are the exception: they must not draw over a running
+    TUI; their errors belong in the activity log instead.
+    """
+    if not foreground():
+        return
     settle()  # clear the live status line first
     lines = [
         f"✗ {diagnosis.title}",

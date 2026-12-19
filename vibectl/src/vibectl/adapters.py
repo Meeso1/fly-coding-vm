@@ -140,7 +140,10 @@ class CommandAdapter:
                     self.log.redact(res.stderr),
                     already_streamed=False,
                 )
-            if log_path:
+            # `ui.command_output` is already a no-op off the foreground thread;
+            # guard this raw echo too so a background call (e.g. the connect-pin
+            # refresher) can never print over a running TUI in `-v` mode.
+            if log_path and ui.foreground():
                 print(f"full output: {log_path}", file=sys.stderr)
         return Result.Ok(
             CommandOutput(

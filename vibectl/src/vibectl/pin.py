@@ -4,6 +4,10 @@ On connect a freshness pin is written to the VM's /data volume via
 ``fly machine exec`` (expiry = now + 90s). A background thread refreshes it
 every 30s and the pin is removed on exit. vm-tools watch.py treats a live pin
 as "busy", so the idle timer cannot fire while a client is connected.
+
+The refresher runs in a daemon thread while ``opencode`` owns the terminal;
+its ``machine_exec`` calls must stay console-silent (the ui module restricts
+all status/decoration writes to the foreground thread for exactly this reason).
 """
 
 from __future__ import annotations

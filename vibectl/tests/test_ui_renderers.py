@@ -1,5 +1,7 @@
 """ui foundation: color gating, plain lines, tables, and middle-layer renderers."""
 
+import threading
+
 import pytest
 from rich.text import Text
 
@@ -162,3 +164,86 @@ def test_renderers_work_in_plain_mode(renderer):
     renderer("a line", "stdout")
     renderer("another", "stderr")
     assert True
+
+
+# --- background threads must never draw on the terminal ----------------------
+
+
+def test_foreground_true_only_on_main_thread():
+    assert ui.foreground() is True
+    seen = {}
+
+    def background():
+        seen["bg"] = ui.foreground()
+
+    t = threading.Thread(target=background)
+    t.start()
+    t.join()
+    assert seen["bg"] is False
+
+
+class _RecordingStatusConsole:
+    """Minimal stand-in for a Rich Console that records status-line creations."""
+
+    def __init__(self):
+        self.status_calls = 0
+        self.printed = []
+
+    def status(self, *args, **kwargs):
+        self.status_calls += 1
+        return _FakeStatus()
+
+    def print(self, *args, **kwargs):
+        self.printed.append((args, kwargs))
+
+
+class _FakeStatus:
+    def start(self):
+        return self
+
+    def update(self, *args, **kwargs):
+        return self
+
+    def stop(self):
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return None
+
+
+def test_background_threads_never_create_status_line(monkeypatch):
+    # Regression for the `connect_pin` refresher: its daemon thread used to
+    # re-create/update the shared spinner line while `opencode` owned the TUI.
+    monkeypatch.setattr(ui, "interactive", lambda: True)  # force decoration on
+    rec = _RecordingStatusConsole()
+    monkeypatch.setattr(ui, "status_console", rec)
+    ui.set_plain(False)
+    ui.set_verbose(False)
+    seen = {}
+
+    with ui.job("cmd"):
+        assert rec.status_calls == 0  # lazily created on first foreground step
+
+        def background():
+            with ui.spinner("refreshing pin"):
+                seen["bg_spinner"] = rec.status_calls
+            ui.step("refreshing pin (step)")
+            ui.command_output("noise\n", "")
+            seen["bg_after"] = rec.status_calls
+
+        t = threading.Thread(target=background)
+        t.start()
+        t.join()
+
+        # A background thread must not touch the status line or echo output.
+        assert seen["bg_spinner"] == 0
+        assert seen["bg_after"] == 0
+        assert rec.printed == []
+
+        # The foreground thread still owns the single live line.
+        with ui.spinner("doing work"):
+            seen["fg"] = rec.status_calls
+        assert seen["fg"] >= 1
