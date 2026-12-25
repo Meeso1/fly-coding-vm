@@ -1,17 +1,34 @@
 ---
 name: gh-token
-description: Mint a fresh repo-scoped GitHub App token (valid 1h) and store it in /data/state/gh_token. Use when git push or gh calls fail with 401 (expired token).
+description: Get a repo-scoped GitHub App token (valid 1 h) from the VM state DB. Use when git push or gh calls fail with 401 (expired token).
 ---
 
+GitHub access uses **repo-scoped GitHub App tokens** (valid 1 h, scoped to ONE
+repo at mint time). They live in the VM state DB (`/data/state/state.db`,
+table `tokens`, one row per repo) — there is no global `gh_token` file any
+more, and nothing is written under `/data/state` as a loose file.
+
+`vm-tools token <owner/repo>` returns the stored token while it is still valid
+and otherwise mints and stores a fresh one:
+
 ```bash
-vm-tools mint-gh-token <owner/repo> --save
+export GITHUB_TOKEN="$(vm-tools token <owner/repo>)"
 ```
 
-Then in any shell that needs the GitHub CLI:
+To force a brand-new token regardless of the stored one (e.g. it was revoked):
 
 ```bash
-export GITHUB_TOKEN="$(cat /data/state/gh_token)"
+vm-tools mint-gh-token <owner/repo>     # prints a fresh 1 h token for that repo
 ```
 
-(git inside `/root/work/<repo>` already has a credential helper reading
-`$GITHUB_TOKEN` from the environment.)
+git inside `/root/work/<repo>` uses a credential helper that reads
+`$GITHUB_TOKEN` from the environment, and the `gh` CLI honours the same
+variable — export it in every shell that needs it.
+
+Notes:
+
+- `vm-tools start-work` mints and stores the token for its repo itself and
+  tells the worker to `export GITHUB_TOKEN` from it; refresh it with this skill
+  on a 401 (the worker's wrapped prompt carries the same rule).
+- The token is scoped to the repository you name: use the `owner/repo` of the
+  repo you are working on, not another one.

@@ -17,8 +17,9 @@ from pathlib import Path
 from . import ui
 from .commandlog import CommandLog
 from .config import Config, ConfigError, require_fly
-from .errors import CommandError, diagnose_command
+from .errors import CommandError, diagnose_command, diagnose_remote_exec
 from .log import ActivityLog
+from .result import ErrorKind, Failure
 
 
 def parse_machine_id(payload: str) -> str:
@@ -124,6 +125,21 @@ class CommandResult:
     stdout: str = ""
     stderr: str = ""
     duration_s: float = 0.0
+
+
+def envelope_field(envelope: dict, key: str) -> object:
+    """Read ``key`` from a ``fly <cmd> --json`` envelope, tolerating key casing.
+
+    flyctl documents the ``machine exec --json`` envelope as
+    ``{"exit_code": .., "stdout": .., "stderr": ..}``; keys are matched
+    case- and underscore-insensitively (``exitCode``/``ExitCode``/``exit_code``
+    all resolve) so a flyctl casing change cannot break parsing.
+    """
+    wanted = key.lower().replace("_", "")
+    for name, value in envelope.items():
+        if str(name).lower().replace("_", "") == wanted:
+            return value
+    return None
 
 
 def invoke(
@@ -361,6 +377,26 @@ class Runner:
             return "<machine-id>"
         return parse_machine_id(out)
 
+    def _exec_args(
+        self, remote_cmd: list[str], *, json_out: bool, timeout: int | None
+    ) -> list[str]:
+        """The ``fly machine exec`` argv for ``remote_cmd`` (shared by both exec paths).
+
+        flyctl expects ONE string after ``--`` which it word-splits WITHOUT a
+        shell; argv tokens are ``shlex.quote``-joined so they split back into
+        the same argv. ``--timeout <n>`` (seconds; the Machines API defaults to
+        only 10 s) goes before ``--`` when given.
+        """
+        mid = self.machine_id()
+        cmd_str = " ".join(shlex.quote(a) for a in remote_cmd)
+        args = ["machine", "exec", mid, "-a", self.cfg.app]
+        if json_out:
+            args.append("--json")
+        if timeout is not None:
+            args += ["--timeout", str(timeout)]
+        args += ["--", cmd_str]
+        return args
+
     def machine_exec(
         self,
         remote_cmd: list[str],
@@ -369,6 +405,7 @@ class Runner:
         sensitive: bool = False,
         live: bool = False,
         renderer=None,
+        timeout: int | None = None,
     ) -> int | str:
         """Run a remote command via ``fly machine exec``.
 
@@ -377,10 +414,13 @@ class Runner:
         back into the same argv. For pipes/compound commands pass
         ``sh -c '...'`` as the remote command. ``renderer`` formats the live
         stream (default ``ui.exec_renderer`` at the call site).
+        ``timeout`` (seconds) is passed as ``--timeout <n>``: flyctl itself
+        still exits 0 when the REMOTE command exits non-zero (it only prints
+        the code), so callers that need to judge the remote outcome must
+        parse the captured output themselves or use
+        :meth:`machine_exec_json`.
         """
-        mid = self.machine_id()
-        cmd_str = " ".join(shlex.quote(a) for a in remote_cmd)
-        args = ["machine", "exec", mid, "-a", self.cfg.app, "--", cmd_str]
+        args = self._exec_args(remote_cmd, json_out=False, timeout=timeout)
         if capture:
             return self.capture(
                 args, sensitive=sensitive, label="Running remote command",
@@ -388,6 +428,106 @@ class Runner:
             ).strip()
         return self.run(
             args, label="Running remote command", live=live, renderer=renderer
+        )
+
+    def machine_exec_json(
+        self, remote_cmd: list[str], *, sensitive: bool = False,
+        timeout: int | None = None,
+    ) -> dict:
+        """Run a remote command via ``fly machine exec --json``; return the envelope.
+
+        The envelope is flyctl's JSON object carrying the REMOTE command's
+        ``exit_code``, ``stdout`` and ``stderr`` (key casing tolerated via
+        :func:`envelope_field`). Unlike plain ``machine exec`` this is the
+        only way to observe a non-zero remote exit: flyctl exits 0 itself.
+
+        A non-zero remote ``exit_code`` is an error: :class:`CommandError` is
+        raised with a :class:`~vibectl.result.Failure` whose ``summary`` is
+        the remote command's own brief JSON ``error`` when it printed the
+        vm-tools convention ``{"ok": false, "error": ...}`` (else "exited
+        with code N"), and whose ``raw`` holds the redacted remote
+        stdout/stderr. Output that is not a JSON object is also a
+        ``CommandError``. In ``--dry-run`` the fly equivalent is printed and
+        ``{}`` is returned.
+        """
+        args = self._exec_args(remote_cmd, json_out=True, timeout=timeout)
+        out = self.capture(
+            args, sensitive=sensitive, label="Running remote command"
+        )
+        if self.cfg.dry_run:
+            return {}
+        shown = shlex.join(["fly", *args])
+        try:
+            envelope = json.loads(out)
+        except json.JSONDecodeError as exc:
+            raise CommandError(
+                Failure(
+                    kind=ErrorKind.UNKNOWN,
+                    title="Could not parse `fly machine exec --json`",
+                    summary=f"`{shown}` printed something other than JSON: {exc}",
+                    causes=("flyctl printed a non-JSON reply",),
+                    suggestions=(
+                        "re-run with --dry-run to inspect the exact command",
+                        "check `vibectl status` / `vibectl logs`",
+                    ),
+                    raw=self.log.redact(out[:2000]),
+                    cmd=shown,
+                    rc=2,
+                    app=self.cfg.app,
+                )
+            ) from exc
+        if not isinstance(envelope, dict):
+            raise CommandError(
+                Failure(
+                    kind=ErrorKind.UNKNOWN,
+                    title="Unexpected `fly machine exec --json` reply",
+                    summary=f"`{shown}` did not print a JSON object",
+                    causes=("flyctl printed an unexpected reply",),
+                    suggestions=("re-run the command",),
+                    raw=self.log.redact(out[:2000]),
+                    cmd=shown,
+                    rc=2,
+                    app=self.cfg.app,
+                )
+            )
+        rc = envelope_field(envelope, "exit_code")
+        try:
+            rc = int(rc) if rc is not None else 0  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            rc = 0
+        if rc != 0:
+            raise CommandError(
+                diagnose_remote_exec(
+                    cmd=["fly", *args],
+                    rc=rc,
+                    stdout=str(envelope_field(envelope, "stdout") or ""),
+                    stderr=str(envelope_field(envelope, "stderr") or ""),
+                    app=self.cfg.app,
+                    redact=self.log.redact,
+                )
+            )
+        return envelope
+
+    def sftp_put(self, local: str, remote: str) -> None:
+        """Upload ``local`` to ``remote`` on the VM over SFTP (``fly ssh sftp put``).
+
+        ``-q`` suppresses the WireGuard progress output and ``--mode 0600``
+        keeps the uploaded file private (prompt files, summaries). The
+        transfer goes through flyctl's built-in SSH/SFTP channel on the
+        machine's private network — the same flyctl login as every other
+        command, no SSH server of our own. ``fly ssh sftp put`` NEVER
+        overwrites an existing remote file (it fails instead), so callers
+        must pass a unique ``remote`` path (e.g.
+        ``/tmp/worker_prompt_<uuid4>.txt``). On failure a
+        :class:`CommandError` is raised.
+        """
+        mid = self.machine_id()
+        self.run(
+            [
+                "ssh", "sftp", "put", local, remote,
+                "-a", self.cfg.app, "--machine", mid, "-q", "--mode", "0600",
+            ],
+            label="Uploading file to the VM",
         )
 
 

@@ -335,7 +335,12 @@ def test_adapter_execute_writes_exact_exit_log_line(tmp_path, monkeypatch):
     assert "fly machine start m1 -a my-vm -> exit 7" in text
 
 
-def test_streaming_commands_pass_renderers(monkeypatch):
+def _exec_envelope(reply: dict) -> str:
+    """What ``fly machine exec --json`` prints for one ``vm-tools state`` reply."""
+    return json.dumps({"exit_code": 0, "stdout": json.dumps(reply), "stderr": ""})
+
+
+def test_streaming_commands_pass_renderers(monkeypatch, capsys):
     seen = []
 
     def spy(cmd, *, cwd=None, label=None, live=False, renderer=None,
@@ -348,7 +353,19 @@ def test_streaming_commands_pass_renderers(monkeypatch):
                 "sensitive": sensitive,
             }
         )
-        out = json.dumps([_machine()]) if "list" in cmd else ""
+        if "list" in cmd:
+            out = json.dumps([_machine()])
+        elif "exec" in cmd and "--json" in cmd:
+            # `fly machine exec --json` answers with the envelope whose stdout
+            # is the one `vm-tools state` JSON line (the ExecStore transport
+            # `password` reads the state DB through); anything else is an error.
+            remote = cmd[-1]
+            if "schema-version" in remote:
+                out = _exec_envelope({"ok": True, "data": {"version": 2}})
+            else:
+                out = _exec_envelope({"ok": True, "data": {"value": "recovered-pw"}})
+        else:
+            out = ""
         return CommandResult(
             cmd=list(cmd), shown=" ".join(cmd), rc=0, stdout=out, stderr=""
         )
@@ -369,9 +386,16 @@ def test_streaming_commands_pass_renderers(monkeypatch):
     assert commands.cmd_exec(_ns(cmd=["--", "uptime"]), r) == 0
     assert seen[-1]["renderer"] is ui.exec_renderer and seen[-1]["live"] is True
 
-    # password -> sensitive capture, never echoed/logged
+    # password -> the state DB through ExecStore: the schema-version check
+    # first (plain capture, never migrates), then ONE sensitive capture of
+    # the state row; the reply is never echoed/logged and never live
     assert commands.cmd_password(_ns(), r) == 0
-    assert seen[-1]["sensitive"] is True and seen[-1]["live"] is False
+    schema_read, password_read = seen[-2], seen[-1]
+    assert "vm-tools state schema-version" in schema_read["cmd"][-1]
+    assert schema_read["sensitive"] is False
+    assert "vm-tools state get-state --key opencode_password" in password_read["cmd"][-1]
+    assert password_read["sensitive"] is True and password_read["live"] is False
+    assert "recovered-pw" in capsys.readouterr().out  # printed RAW (its purpose)
 
     # a live adapter run WITHOUT an explicit renderer defaults to
     # ui.stdout_renderer — never a raw passthrough

@@ -124,14 +124,62 @@ def prompt(r: Runner, text: str, *, title: str, directory: str) -> str:
         return sid
 
 
+def all_sessions(r: Runner, *, page_size: int = 200, max_pages: int = 1000) -> list[dict]:
+    """GET /api/session with FULL cursor pagination (follows ``cursor.next``).
+
+    Mirrors ``vm_tools.watch.all_sessions``: pages are requested with
+    ``limit=<page_size>`` and followed via ``cursor.next`` (URL-quoted) until
+    the cursor is exhausted or a page comes back empty. ``max_pages`` is a
+    safety cap (1000 pages x 200 sessions); reaching it is logged, since a
+    truncated list would silently break the grouped cost conservation.
+    """
+    sessions: list[dict] = []
+    cursor: str | None = None
+    for _ in range(max_pages):
+        path = f"/api/session?limit={page_size}"
+        if cursor:
+            path += "&cursor=" + urllib.parse.quote(cursor, safe="")
+        body = request(r, "GET", path)
+        if r.cfg.dry_run:
+            return sessions
+        data = body.get("data") or []
+        sessions.extend(data)
+        cursor = (body.get("cursor") or {}).get("next")
+        if not cursor or not data:
+            return sessions
+    r.log.event("session pagination cap reached", pages=max_pages, sessions=len(sessions))
+    return sessions
+
+
+def active_session_ids(r: Runner) -> set[str]:
+    """Ids of the sessions with a running agent right now.
+
+    ``GET /api/session/active`` answers ``{"data": {"<sid>": {"type":
+    "running"}}}`` — the live truth; sessions missing from it are idle. A list
+    shape is tolerated defensively.
+    """
+    body = request(r, "GET", "/api/session/active")
+    if r.cfg.dry_run:
+        return set()
+    data = body.get("data") or {}
+    if isinstance(data, dict):
+        return {
+            str(sid)
+            for sid, entry in data.items()
+            if not isinstance(entry, dict) or entry.get("type", "running") == "running"
+        }
+    if isinstance(data, list):
+        return {str(s.get("id")) for s in data if isinstance(s, dict) and s.get("id")}
+    return set()
+
+
 def sessions(r: Runner, *, as_json: bool) -> None:
-    """GET /api/session and print a compact table (or raw JSON)."""
+    """GET /api/session (fully paginated) and print a compact table (or raw JSON)."""
     with proxy_up(r):
-        data = request(r, "GET", "/api/session")
+        rows = all_sessions(r)
         if r.cfg.dry_run:
             return
         ui.settle()
-        rows = data.get("data") or []
         if as_json:
             print(json.dumps(rows, indent=2))
             return

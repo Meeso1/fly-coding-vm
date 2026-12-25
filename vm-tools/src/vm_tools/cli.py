@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 
-from . import __version__
-from .github_app import mint_token
-from .work import save_token, start_work
+from . import __version__, state
+from .github_app import get_or_mint_token, mint_token
+from .work import DEFAULT_CODING_MODELS, DEFAULT_MODEL, brief, save_token, start_work
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The ``vm-tools`` parser (kept as a function so tests can inspect it)."""
     parser = argparse.ArgumentParser(
         prog="vm-tools",
         description="Small CLI tools for a Fly.io coding VM.",
@@ -27,16 +29,41 @@ def main(argv: list[str] | None = None) -> int:
     p_mint.add_argument(
         "--save",
         action="store_true",
-        help="also store the token (0600) in $VM_STATE_DIR/gh_token (default /data/state)",
+        help="also store the token in the state DB (tokens table)",
     )
+
+    p_token = sub.add_parser(
+        "token",
+        help="Print a usable repo-scoped GitHub App token: the stored one while "
+        "unexpired, else a freshly minted one (which is stored).",
+    )
+    p_token.add_argument("repo", help="owner/repo")
 
     p_work = sub.add_parser(
         "start-work",
-        help="Clone/update owner/repo into $VM_WORK_DIR/<repo> (default /root/work) "
-        "and configure git auth. Prints the repo path.",
+        help="Register a work item and delegate it to a repo-rooted worker session "
+        "(fire-and-forget: one ~15 s health check, no waiting); prints one JSON line.",
     )
     p_work.add_argument("repo", help="owner/repo")
-    p_work.add_argument("branch", nargs="?", default=None, help="branch to check out")
+    p_work.add_argument(
+        "branch", nargs="?", default=None, help="branch to check out (default: the repo's default)"
+    )
+    prompt = p_work.add_mutually_exclusive_group(required=True)
+    prompt.add_argument("--prompt-file", metavar="PATH", help="file holding the task text (read here)")
+    prompt.add_argument("--task", metavar="TEXT", help="the task text itself")
+    p_work.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        metavar="REF",
+        help=f"coordinator model pinned on the worker session (default: {DEFAULT_MODEL})",
+    )
+    p_work.add_argument(
+        "--coding-model",
+        default=DEFAULT_CODING_MODELS,
+        metavar="REFS",
+        help="comma-separated ordered fallback list of coding models for subagents "
+        f"(default: {DEFAULT_CODING_MODELS})",
+    )
 
     p_watch = sub.add_parser(
         "watch",
@@ -50,24 +77,51 @@ def main(argv: list[str] | None = None) -> int:
     p_watch.add_argument("--port", type=int, default=int(os.environ.get("OC_PORT", "4096")))
     p_watch.add_argument("--poll-seconds", type=int, default=30)
 
-    args = parser.parse_args(argv)
+    state.add_state_parser(sub)
+    return parser
+
+
+def _fail(exc: BaseException) -> int:
+    """Report a failure briefly on stderr; stdout stays clean."""
+    print(f"vm-tools: {brief(exc)}", file=sys.stderr)
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     if args.command == "mint-gh-token":
-        token = mint_token(args.repo)
-        if args.save:
-            path = save_token(args.repo, token=token)
-            print(f"saved to {path}", file=sys.stderr)
+        try:
+            token = mint_token(args.repo)
+            if args.save:
+                print(save_token(args.repo, token=token), file=sys.stderr)
+        except Exception as exc:
+            return _fail(exc)
+        print(token)
+        return 0
+
+    if args.command == "token":
+        try:
+            token = get_or_mint_token(args.repo)
+        except Exception as exc:
+            return _fail(exc)
         print(token)
         return 0
 
     if args.command == "start-work":
-        dest = start_work(args.repo, args.branch)
-        print(dest)
-        print(
-            'gh CLI: export GITHUB_TOKEN="$(cat "$VM_STATE_DIR/gh_token" 2>/dev/null || cat /data/state/gh_token)"',
-            file=sys.stderr,
+        result = start_work(
+            args.repo,
+            args.branch,
+            prompt_file=args.prompt_file,
+            task=args.task,
+            model=args.model,
+            coding_model=args.coding_model,
         )
-        return 0
+        print(json.dumps(result.to_json()))
+        return 0 if result.ok else 1
+
+    if args.command == "state":
+        return state.run(args.state_args)
 
     if args.command == "watch":
         from . import watch

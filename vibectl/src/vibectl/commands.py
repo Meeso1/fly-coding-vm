@@ -28,7 +28,10 @@ import os
 import shlex
 import signal
 import subprocess
+import uuid
 import webbrowser
+from datetime import datetime, timezone
+from pathlib import Path
 
 from rich.text import Text
 
@@ -45,7 +48,18 @@ from .result import Result
 Args = argparse.Namespace
 
 WATCHER_LOG = "/data/logs/watcher.log"
-PASSWORD_PATH = "/data/state/opencode_password"
+PASSWORD_STATE_KEY = "opencode_password"
+
+# `vibectl work`: the direct delegation flow (plan §7).
+WORKER_PROMPT_DIR = "/tmp"
+#: Must exceed start-work's ~15s health check (the exec API caps it at 600).
+START_WORK_TIMEOUT = 60
+#: The coordinator/planning model pinned on the worker session.
+DEFAULT_MODEL = "openrouter/tencent/hy4"
+#: The ordered coding-subagent fallbacks (plan: GLM first, Devstral second).
+DEFAULT_CODING_MODELS = (
+    "openrouter/~z-ai/glm-flash-latest,openrouter/mistralai/devstral-2512"
+)
 
 # Style tokens for the one-line status (see _state_label).
 _STYLE_MISSING = "grey50"
@@ -334,12 +348,20 @@ def cmd_exec(args: Args, r: Runner) -> int:
 
 
 def cmd_password(args: Args, r: Runner) -> int:
-    """Recover OPENCODE_PASSWORD from the VM and print it RAW (its purpose)."""
+    """Recover OPENCODE_PASSWORD from the VM's state DB and print it RAW (its purpose)."""
     require(r, "password", Precondition.VM_RUNNING)
-    out = r.machine_exec(["cat", PASSWORD_PATH], capture=True, sensitive=True)
-    if not r.cfg.dry_run:
-        ui.settle()  # raw password must replace the status line
-        print(out)
+    from .state import ExecStore
+
+    value = ExecStore(r).get_state(PASSWORD_STATE_KEY)
+    if r.cfg.dry_run:
+        return 0  # the fly equivalent was printed; nothing reached the VM
+    if not value:
+        raise ConfigError(
+            f"no {PASSWORD_STATE_KEY} in the VM's state DB — the VM image predates "
+            "`vm-tools state`; deploy the updated image"
+        )
+    ui.settle()  # raw password must replace the status line
+    print(value)
     return 0
 
 
@@ -420,8 +442,192 @@ def cmd_sessions(args: Args, r: Runner) -> int:
     from .api import sessions as api_sessions
 
     require(r, "sessions", Precondition.VM_RUNNING, Precondition.PASSWORD_PRESENT)
+    if getattr(args, "grouped", False):
+        return _grouped_sessions(args, r)
     api_sessions(r, as_json=args.json)
     return 0
+
+
+def _grouped_sessions(args: Args, r: Runner) -> int:
+    """``vibectl sessions --grouped``: one row per work item with status + cost.
+
+    Reads the work items and their explicit links from the VM's state DB
+    (:class:`~vibectl.state.ExecStore`), then a FULLY paginated
+    ``GET /api/session`` (plus the active sessions) through the proxy, and
+    groups per plan §§5-6/§9. Cost conservation is computed at read time
+    (nothing frozen). ``--json`` emits each group with a ``sessions[]``
+    array retaining the individual costs (and each member's ``share``).
+    """
+    from . import api, grouped
+    from .state import ExecStore
+
+    store = ExecStore(r)  # schema check first: fail fast on an outdated image
+    items = store.list_work_items()
+    with proxy_up(r):
+        sessions = api.all_sessions(r)
+        active = api.active_session_ids(r)
+    if r.cfg.dry_run:
+        return 0  # the fly/curl equivalents were printed; nothing reached the VM
+    links = store.links_for_many(str(s.get("id")) for s in sessions if s.get("id"))
+    report = grouped.build_report(sessions, items, links, active=active)
+    r.log.event(
+        "sessions grouped",
+        work_items=len(report["groups"]),
+        ungrouped=report["ungrouped"] is not None,
+        sessions=report["session_count"],
+    )
+    ui.settle()
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+        return 0
+    ui.table(
+        ["WORK ITEM", "STATUS", "COST", "REPO", "SESS", "SESSIONS"],
+        grouped.report_rows(report),
+        title=f"work items: {r.cfg.app}",
+    )
+    print(grouped.total_line(report))
+    return 0
+
+
+def _fmt_epoch(value: object) -> str:
+    """Epoch seconds -> 'YYYY-MM-DD HH:MM:SS UTC' ('?' on garbage)."""
+    try:
+        return datetime.fromtimestamp(
+            float(value), tz=timezone.utc  # type: ignore[arg-type]
+        ).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (TypeError, ValueError, OSError, OverflowError):
+        return "?"
+
+
+def cmd_failures(args: Args, r: Runner) -> int:
+    """Dump the agent-written free-text failure notes (plan §8)."""
+    require(r, "failures", Precondition.VM_RUNNING, Precondition.PASSWORD_PRESENT)
+    from .state import ExecStore
+
+    rows = ExecStore(r).list_failures(getattr(args, "work_item", None))
+    if r.cfg.dry_run:
+        return 0
+    ui.settle()
+    if getattr(args, "json", False):
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("(no failure notes)")
+        return 0
+    for row in rows:
+        when = _fmt_epoch(row.get("created_at"))
+        work_item = str(row.get("work_item_id") or "?")
+        description = str(row.get("description") or "").rstrip()
+        first, *rest = description.splitlines() or [""]
+        print(f"{when}  {work_item}  {first}")
+        for line in rest:
+            print(f"{'':20}  {line}")
+    return 0
+
+
+def _worker_prompt_path() -> str:
+    """A unique remote path for one prompt upload (`fly ssh sftp put` never overwrites)."""
+    return f"{WORKER_PROMPT_DIR}/worker_prompt_{uuid.uuid4()}.txt"
+
+
+def _parse_repo(repo: str) -> str:
+    """``owner/repo`` (everything else is a usage error, not a fly call)."""
+    owner, _, name = repo.partition("/")
+    if not owner or not name or "/" in name:
+        raise ConfigError(f"--repo must be owner/repo, got {repo!r}")
+    return f"{owner}/{name}"
+
+
+def _start_work_reply(out: str, cmd: list[str], r: Runner) -> dict:
+    """The ``{"ok": ...}`` object from start-work's captured stdout."""
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            reply = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(reply, dict):
+            return reply
+    raise CommandError(
+        Diagnosis(
+            kind=ErrorKind.UNKNOWN,
+            title="Unreadable start-work reply",
+            summary=f"`{shlex.join(cmd)}` printed no JSON line",
+            causes=("the output was not the vm-tools JSON report",),
+            suggestions=("re-run the command", "check `vibectl logs --watcher`"),
+            raw=r.log.redact(out[:2000]),
+            cmd=shlex.join(cmd),
+            rc=2,
+            log_path=None,
+            app=r.cfg.app,
+        )
+    )
+
+
+def cmd_work(args: Args, r: Runner) -> int:
+    """Start a work item DIRECTLY from the CLI (plan §7 "direct flow").
+
+    No ``vibectl connect``, no starter session: the local prompt file is
+    uploaded to a unique ``/tmp/worker_prompt_<uuid4>.txt`` on the VM (SFTP,
+    ``0600`` — the exec request is limited to 16 KiB), then
+    ``vm-tools start-work <owner/repo> --prompt-file ... --model ...
+    --coding-model ...`` runs there with a timeout that exceeds its ~15 s
+    health check. Fire-and-forget: the command prints the returned brief
+    error (non-zero exit) or the work item ID + worker SID, and never waits
+    on the worker. The VM is NEVER auto-started (``require`` fails with the
+    usual "start it with `vibectl start`" hint).
+    """
+    require(r, "work", Precondition.VM_RUNNING, Precondition.PASSWORD_PRESENT)
+    repo = _parse_repo(args.repo)
+    prompt = Path(args.prompt_file)
+    if not prompt.is_file():
+        raise ConfigError(f"prompt file not found: {args.prompt_file}")
+    remote = _worker_prompt_path()
+    cmd = [
+        "vm-tools", "start-work", repo,
+        "--prompt-file", remote,
+        "--model", args.model,
+        "--coding-model", args.coding_model,
+    ]
+    r.sftp_put(str(prompt), remote)
+    out = str(r.machine_exec(cmd, capture=True, timeout=START_WORK_TIMEOUT))
+    if r.cfg.dry_run:
+        return 0  # the fly equivalents were printed; nothing reached the VM
+    reply = _start_work_reply(out, cmd, r)
+    ui.settle()
+    work_item = reply.get("work_item_id")
+    if reply.get("ok") is True:
+        r.log.event(
+            "work started", work_item=str(work_item), sid=str(reply.get("worker_sid"))
+        )
+        print(f"work item: {work_item}")
+        print(f"worker session: {reply.get('worker_sid')}")
+        print(f"state: {reply.get('state') or 'running'}")
+        return 0
+    hint = (
+        f" `vibectl sessions --grouped` / `vibectl failures"
+        f"{' --work-item ' + str(work_item) if work_item else ''}`"
+    )
+    raise CommandError(
+        Diagnosis(
+            kind=ErrorKind.UNKNOWN,
+            title="start-work failed",
+            summary=str(reply.get("error") or "start-work reported a failure")
+            + (f" (work item {work_item})" if work_item else ""),
+            causes=(str(reply.get("error") or "the delegation aborted before a worker ran"),),
+            suggestions=(
+                f"inspect the linked sessions and notes with{hint}",
+                "check `vibectl logs --watcher`",
+            ),
+            raw=r.log.redact(out[:2000]),
+            cmd=shlex.join(cmd),
+            rc=1,
+            log_path=None,
+            app=r.cfg.app,
+        )
+    )
 
 
 def cmd_messages(args: Args, r: Runner) -> int:
@@ -455,6 +661,7 @@ __all__ = [
     "cmd_deploy",
     "cmd_events",
     "cmd_exec",
+    "cmd_failures",
     "cmd_logs",
     "cmd_metrics",
     "cmd_messages",
@@ -464,4 +671,5 @@ __all__ = [
     "cmd_start",
     "cmd_status",
     "cmd_stop",
+    "cmd_work",
 ]

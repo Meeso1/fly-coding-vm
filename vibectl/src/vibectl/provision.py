@@ -56,8 +56,20 @@ Args = argparse.Namespace
 
 DEFAULT_REGION = "iad"
 
-# Build context flyctl needs: exactly what the Dockerfile COPYs + fly.toml.
-DEPLOY_FILES = ("fly.toml", "Dockerfile", "entrypoint.sh", "vm-tools", "skills", "home")
+# Build context flyctl needs: exactly what the Dockerfile COPYs + fly.toml,
+# plus .dockerignore so Docker honors it in the copied context. `shared` is
+# COPYed next to vm-tools for uv's path dependency; vm-tools/vibectl venvs
+# and caches are excluded from the copy below and by .dockerignore.
+DEPLOY_FILES = (
+    "fly.toml",
+    "Dockerfile",
+    ".dockerignore",
+    "entrypoint.sh",
+    "shared",
+    "vm-tools",
+    "skills",
+    "home",
+)
 
 SECRET_NAMES = (
     "OPENCODE_PASSWORD",
@@ -114,7 +126,9 @@ def _temp_deploy_dir() -> Iterator[Path]:
     Yields the temp dir and removes it afterwards, whatever happens: fly
     always builds from the copy, so the checkout stays byte-identical and two
     concurrent deploys cannot share any mutable file. Errors clearly when run
-    outside a checkout.
+    outside a checkout. Virtualenvs and caches are never copied: a
+    ``shared/.venv`` or ``vm-tools/.venv`` in the build context is huge and
+    breaks ``uv tool install`` inside the image.
     """
     src = Path.cwd()
     missing = [f for f in DEPLOY_FILES if not (src / f).exists()]
@@ -128,7 +142,10 @@ def _temp_deploy_dir() -> Iterator[Path]:
         for name in DEPLOY_FILES:
             s, d = src / name, tmp / name
             if s.is_dir():
-                shutil.copytree(s, d)
+                shutil.copytree(
+                    s, d,
+                    ignore=shutil.ignore_patterns(".venv", ".pytest_cache", "__pycache__", "*.pyc"),
+                )
             else:
                 shutil.copy2(s, d)
         yield tmp

@@ -13,7 +13,9 @@ from .fly import Runner
 from .log import ActivityLog
 from .provision import init as init_cmd
 
-_PASSWORD_COMMANDS = frozenset({"connect", "proxy", "prompt", "sessions", "messages"})
+_PASSWORD_COMMANDS = frozenset(
+    {"connect", "proxy", "prompt", "sessions", "messages", "failures", "work"}
+)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -118,7 +120,49 @@ def _parser() -> argparse.ArgumentParser:
     p_sessions = sub.add_parser(
         "sessions", help="list sessions with per-session cost (GET /api/session)"
     )
-    p_sessions.add_argument("--json", action="store_true", help="print raw JSON")
+    p_sessions.add_argument(
+        "--json", action="store_true", help="print raw JSON (flat list, or the grouped report)"
+    )
+    p_sessions.add_argument(
+        "--grouped",
+        action="store_true",
+        help="one row per work item: the explicitly linked sessions plus their "
+        "parentID children, an effective status (pending/running/succeeded/"
+        "failed) and the group cost (a shared starter's cost divided equally "
+        "by its work items); ungrouped sessions keep their own bucket",
+    )
+    p_failures = sub.add_parser(
+        "failures",
+        help="dump the agent-written free-text failure notes from the VM's state DB",
+    )
+    p_failures.add_argument(
+        "--work-item", help="only this work item's notes (default: all of them)"
+    )
+    p_failures.add_argument("--json", action="store_true", help="print raw JSON")
+    p_work = sub.add_parser(
+        "work",
+        help="start a work item directly: upload <prompt-file> to the VM and run "
+        "vm-tools start-work there (no connect session, no starter)",
+    )
+    p_work.add_argument("prompt_file", help="local file with the worker prompt text")
+    p_work.add_argument(
+        "--repo",
+        required=True,
+        help="owner/repo to clone into /root/work on the VM",
+    )
+    p_work.add_argument(
+        "--model",
+        default=commands.DEFAULT_MODEL,
+        help=f"the coordinator/planning model pinned on the worker session "
+        f"(default: {commands.DEFAULT_MODEL})",
+    )
+    p_work.add_argument(
+        "--coding-model",
+        default=commands.DEFAULT_CODING_MODELS,
+        metavar="REFS",
+        help="comma-separated ORDERED fallback refs for coding subagents "
+        f"(default: {commands.DEFAULT_CODING_MODELS})",
+    )
     p_msgs = sub.add_parser(
         "messages",
         help="show one session's metadata + full conversation, oldest first "
@@ -137,7 +181,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     sub.add_parser(
         "metrics",
-        help="show per-VM-run LLM cost from /data/state/metrics.jsonl",
+        help="show per-VM-run LLM cost from the VM's state DB (vm-tools state list-runs)",
     )
     sub.add_parser("deploy", help="fly deploy -a $FLY_APP")
     return parser
@@ -170,6 +214,10 @@ def _dispatch(args: argparse.Namespace, r) -> int:
         return commands.cmd_prompt(args, r)
     if cmd == "sessions":
         return commands.cmd_sessions(args, r)
+    if cmd == "failures":
+        return commands.cmd_failures(args, r)
+    if cmd == "work":
+        return commands.cmd_work(args, r)
     if cmd == "messages":
         return commands.cmd_messages(args, r)
     if cmd == "metrics":

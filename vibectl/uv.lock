@@ -98,11 +98,22 @@ wheels = [
 ]
 
 [[package]]
+name = "shared"
+version = "0.1.0"
+source = { directory = "../shared" }
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
 name = "vibectl"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "rich" },
+    { name = "shared" },
 ]
 
 [package.dev-dependencies]
@@ -111,7 +122,10 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "rich", specifier = ">=13.9" }]
+requires-dist = [
+    { name = "rich", specifier = ">=13.9" },
+    { name = "shared", directory = "../shared" },
+]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=8" }]

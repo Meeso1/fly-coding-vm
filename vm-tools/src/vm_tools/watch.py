@@ -8,8 +8,14 @@ multiple sessions all count, and a connected client is never cut off.
 
 Stop = POST to the in-guest Machines API unix socket ``/.fly/api``; compute is
 billed per second, so billing stops when the machine reaches ``stopped``. Right
-before stopping, one line is appended to ``metrics.jsonl`` capturing the total
-OpenCode LLM cost observed for this VM run (start -> stop).
+before stopping, one ``metric_runs`` row is written to the shared state DB
+capturing the total OpenCode LLM cost observed for this VM run (start -> stop).
+
+The watcher reads everything it needs from the shared state DB
+(``$VM_STATE_DIR/state.db``): the OpenCode password, ``started_at``, the
+connect pin and the current ``boot_id``. A pin is live only while its expiry
+is in the future AND it was written by the current boot (``pin.boot_id ==
+state.boot_id``), so a pin left behind by an earlier boot never counts.
 
 Fail-open: if the OpenCode API is unreachable/unparseable, the machine is
 treated as busy (the max-uptime backstop still applies).
@@ -20,13 +26,14 @@ from __future__ import annotations
 import json
 import os
 import time
-from pathlib import Path
 
 import httpx
+from shared import SqliteStore, StateStore
 
 FLY_API_SOCKET = os.environ.get("FLY_API_SOCKET", "/.fly/api")
-PIN_FILE = "connect-pin"
-METRICS_FILE = "metrics.jsonl"
+PASSWORD_KEY = "opencode_password"
+STARTED_KEY = "started_at"
+BOOT_ID_KEY = "boot_id"
 
 
 def log(msg: str) -> None:
@@ -73,31 +80,43 @@ def last_updated_ms(sessions: list[dict]) -> int:
 # --- connect pin -----------------------------------------------------------
 
 
-def pin_valid(
-    state_dir: Path, *, now: float | None = None, started: int | None = None
-) -> bool:
-    """True while a fresh (unexpired) connect pin exists on the volume.
-
-    A pin is invalid when its expiry has passed, the file is missing/unreadable,
-    or it predates the current boot (the machine was restarted) — checked via
-    its mtime against the watcher's ``started`` timestamp. Expiry alone already
-    makes stale/abandoned pins self-invalidating.
-    """
-    now = time.time() if now is None else now
-    pin = state_dir / PIN_FILE
+def read_state(store: StateStore, key: str) -> str | None:
+    """One single-valued state row, or ``None`` when it is absent or unreadable."""
     try:
-        expiry = float(pin.read_text().strip())
-    except (OSError, ValueError):
+        return store.get_state(key)
+    except Exception as exc:
+        log(f"could not read {key} from the state DB: {exc}")
+        return None
+
+
+def pin_is_valid(pin: dict | None, boot_id: str | None, *, now: float) -> bool:
+    """True while the pin is unexpired AND was written by the current boot.
+
+    ``pin`` is ``{"expiry": float, "boot_id": str}`` (``StateStore.get_pin()``)
+    and ``boot_id`` the current ``boot_id`` state row. A missing/unparseable
+    pin, an expiry that has passed, or a pin from another boot (the machine was
+    restarted since it was written) are all invalid.
+    """
+    if not pin:
+        return False
+    try:
+        expiry = float(pin.get("expiry"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
         return False
     if expiry <= now:
         return False
-    if started is not None:
-        try:
-            if pin.stat().st_mtime < started:
-                return False
-        except OSError:
-            return False
-    return True
+    return bool(boot_id) and pin.get("boot_id") == boot_id
+
+
+def pin_valid(store: StateStore, *, now: float | None = None) -> bool:
+    """True while a live connect pin exists in the state DB (expiry + boot check)."""
+    now = time.time() if now is None else now
+    try:
+        pin = store.get_pin()
+    except Exception as exc:
+        log(f"could not read connect pin (treated as no pin): {exc}")
+        return False
+    return pin_is_valid(pin, read_state(store, BOOT_ID_KEY), now=now)
 
 
 def compute_busy(
@@ -138,33 +157,33 @@ def session_costs(client: httpx.Client) -> tuple[float, list[dict]]:
 
 
 def append_metrics(
-    state_dir: Path,
+    store: StateStore,
     *,
     started: int,
     reason: str,
     llm_cost_usd: float,
     sessions: list[dict],
-) -> None:
-    """Append one JSON line describing this VM run (start -> stop)."""
-    record = {
-        "started_at": started,
-        "stopped_at": int(time.time()),
-        "reason": reason,
-        "llm_cost_usd": round(llm_cost_usd, 6),
-        "sessions": sessions,
-    }
+) -> dict | None:
+    """Record one VM run (start -> stop) as a ``metric_runs`` row.
+
+    ``total_cost_usd`` equals ``llm_cost_usd``: the only cost observed is the
+    per-session OpenCode cost. Returns the ``{"id": ...}`` of the new row, or
+    ``None`` when the row could not be written (logged, never raised).
+    """
+    stopped_at = int(time.time())
     try:
-        state_dir.mkdir(parents=True, exist_ok=True)
-        with (state_dir / METRICS_FILE).open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record) + "\n")
-    except OSError as exc:
+        return store.add_run(
+            started, stopped_at, reason, llm_cost_usd, llm_cost_usd, json.dumps(sessions)
+        )
+    except Exception as exc:
         log(f"could not write metrics: {exc}")
+        return None
 
 
 def record_run_metrics(
-    port: int, password: str, started: int, reason: str, state_dir: Path
+    port: int, password: str, started: int, reason: str, store: StateStore
 ) -> None:
-    """Collect session costs and append a metrics line, right before stopping."""
+    """Collect session costs and record a metrics row, right before stopping."""
     try:
         if password:
             with oc_client(port, password) as client:
@@ -175,7 +194,7 @@ def record_run_metrics(
         log(f"could not collect session costs for metrics: {exc}")
         total, rows = 0.0, []
     append_metrics(
-        state_dir, started=started, reason=reason, llm_cost_usd=total, sessions=rows
+        store, started=started, reason=reason, llm_cost_usd=total, sessions=rows
     )
 
 
@@ -192,29 +211,39 @@ def stop_machine() -> None:
     log(f"stop request via {FLY_API_SOCKET} -> HTTP {r.status_code}")
 
 
+def _as_int(value: object) -> int | None:
+    try:
+        return int(float(value))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
 def run(
     *,
     idle_minutes: int = 15,
     max_uptime_hours: int = 12,
     port: int = 4096,
     poll_seconds: int = 30,
-    state_dir: Path | None = None,
+    store: StateStore | None = None,
     password: str | None = None,
 ) -> int:
-    state_dir = state_dir or Path(os.environ.get("VM_STATE_DIR", "/data/state"))
-    if password is None:
-        password = os.environ.get("OPENCODE_PASSWORD", "")
+    """Watch until the machine may be stopped; returns after the stop request.
 
-    started_file = state_dir / "started_at"
-    try:
-        started = int(started_file.read_text().strip())
-    except Exception:
+    Password, ``started_at`` and the connect pin come from the state DB. An
+    explicit ``password`` overrides the stored one; no password means the
+    fail-open "always busy" behaviour below.
+    """
+    store = store or SqliteStore()
+    if password is None:
+        password = read_state(store, PASSWORD_KEY) or ""
+
+    started = _as_int(read_state(store, STARTED_KEY))
+    if started is None:
         started = int(time.time())
         try:
-            state_dir.mkdir(parents=True, exist_ok=True)
-            started_file.write_text(str(started))
-        except OSError:
-            pass
+            store.set_state(STARTED_KEY, str(started))
+        except Exception as exc:
+            log(f"could not store started_at: {exc}")
 
     log(
         f"watching OpenCode on :{port} "
@@ -227,11 +256,11 @@ def run(
         now = time.time()
         if now - started >= max_uptime_hours * 3600:
             log(f"max uptime {max_uptime_hours}h reached")
-            record_run_metrics(port, password, started, "max_uptime", state_dir)
+            record_run_metrics(port, password, started, "max_uptime", store)
             stop_machine()
             return 0
 
-        pinned = pin_valid(state_dir, now=now, started=started)
+        pinned = pin_valid(store, now=now)
         if pinned and not was_pinned:
             log("connect pin active; idle-stop suspended")
         elif was_pinned and not pinned:
@@ -264,7 +293,7 @@ def run(
                 )
             elif now - idle_since >= idle_minutes * 60:
                 log(f"idle for {idle_minutes} min")
-                record_run_metrics(port, password, started, "idle", state_dir)
+                record_run_metrics(port, password, started, "idle", store)
                 stop_machine()
                 return 0
 

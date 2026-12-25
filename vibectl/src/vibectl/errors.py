@@ -11,6 +11,7 @@ Everything that goes into a Failure is passed through the caller's
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 from collections.abc import Callable
@@ -333,6 +334,61 @@ def diagnose_api(
     )
 
 
+def _brief_json_error(stdout: str) -> str | None:
+    """The ``error`` of the last JSON line in ``stdout`` when it follows the
+    vm-tools convention ``{"ok": false, "error": "<brief>"}``; else None."""
+    for line in reversed(stdout.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("ok") is False and obj.get("error"):
+            return str(obj["error"])
+    return None
+
+
+def diagnose_remote_exec(
+    *,
+    cmd: list[str],
+    rc: int,
+    stdout: str,
+    stderr: str,
+    app: str | None,
+    redact: Callable[[str], str],
+) -> Failure:
+    """Turn a remote command's non-zero exit into a friendly Failure.
+
+    Used for exits observed through ``fly machine exec --json`` (plain
+    ``machine exec`` hides them: flyctl itself exits 0). The remote command's
+    OWN report wins: vm-tools commands print exactly one JSON line, and
+    ``{"ok": false, "error": "<brief>"}`` becomes the summary so the user sees
+    the real cause instead of "exit code 1". Both streams are kept (redacted)
+    in ``raw`` because the useful line is usually on stdout.
+    """
+    shown = redact(shlex.join(cmd))
+    out = redact(stdout or "")
+    err = redact(stderr or "")
+    brief = _brief_json_error(out)
+    summary = brief or f"the command run on the VM exited with code {rc}"
+    return Failure(
+        kind=ErrorKind.UNKNOWN,
+        title="Command failed on the VM",
+        summary=summary,
+        causes=(brief,) if brief else (f"the remote command exited with code {rc}",),
+        suggestions=(
+            "the detail line is the remote command's own error report",
+            "inspect the VM with `vibectl logs --watcher` or `vibectl exec -- ...`",
+        ),
+        raw=_trim("\n".join(part for part in (out, err) if part)),
+        cmd=shown,
+        rc=rc,
+        app=app,
+    )
+
+
 def classify(
     *,
     cmd: list[str],
@@ -366,4 +422,5 @@ __all__ = [
     "classify",
     "diagnose_api",
     "diagnose_command",
+    "diagnose_remote_exec",
 ]

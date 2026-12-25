@@ -7,6 +7,11 @@ to the installation (returned by GET /repos/{repo}/installation): GitHub
 rejects (HTTP 422) any requested permission the installation does not grant
 at >= the requested level, so a minimal `contents: write` + `metadata: read`
 installation works without a `pull_requests` grant. Tokens expire after 1 hour.
+
+``get_or_mint_token(repo)`` returns a stored token from the shared state DB
+(``tokens`` table) while it is unexpired and otherwise mints and stores a fresh
+one. The old single ``/data/state/gh_token`` file is not used: it was global,
+so parallel workers on different repos overwrote each other.
 """
 
 from __future__ import annotations
@@ -15,11 +20,14 @@ import base64
 import json
 import os
 import time
+from datetime import datetime
 
 import httpx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.hashes import SHA256
+
+from shared import SqliteStore
 
 API = "https://api.github.com"
 API_VERSION = "2022-11-28"
@@ -29,6 +37,11 @@ DEFAULT_PERMISSIONS = {
     "metadata": "read",
     "pull_requests": "write",
 }
+
+# GitHub installation tokens live 1 hour; a stored one is reused only while
+# at least this much of its lifetime remains, so it cannot expire mid-clone.
+TOKEN_LIFETIME_S = 3600
+TOKEN_MARGIN_S = 60
 
 _LEVELS = {"read": 0, "write": 1, "admin": 2}
 
@@ -69,16 +82,32 @@ def make_jwt(app_id: str, private_key_pem: str, *, lifetime_s: int = 540) -> str
     return f"{header}.{payload}.{_b64url(signature)}"
 
 
-def mint_token(
+def _env(name: str) -> str:
+    """A required GitHub App secret from the environment, with a clear error."""
+    value = os.environ.get(name, "")
+    if not value:
+        raise RuntimeError(f"{name} is not set")
+    return value
+
+
+def _expires_at(value: object, *, fallback: float) -> float:
+    """Epoch seconds of GitHub's ISO-8601 ``expires_at`` (e.g. ...Z), or ``fallback``."""
+    try:
+        return datetime.fromisoformat(str(value)).timestamp()
+    except (TypeError, ValueError):
+        return fallback
+
+
+def mint_token_with_expiry(
     repo: str,
     *,
     app_id: str | None = None,
     private_key: str | None = None,
     permissions: dict | None = None,
-) -> str:
-    """Return a 1h installation access token (ghs_...) for owner/repo only."""
-    app_id = app_id or os.environ["GITHUB_APP_ID"]
-    private_key = private_key or os.environ["GITHUB_APP_PRIVATE_KEY"]
+) -> tuple[str, float]:
+    """``(token, expires_at)``: a 1h installation access token for owner/repo only."""
+    app_id = app_id or _env("GITHUB_APP_ID")
+    private_key = private_key or _env("GITHUB_APP_PRIVATE_KEY")
     repo_name = repo.split("/", 1)[1]
     wanted = DEFAULT_PERMISSIONS if permissions is None else permissions
 
@@ -108,4 +137,43 @@ def mint_token(
         data = resp.json()
         # sanity: never hand out a token wider than requested
         assert data.get("repository_selection") in ("selected", None), data
-        return data["token"]
+        expires_at = _expires_at(data.get("expires_at"), fallback=time.time() + TOKEN_LIFETIME_S)
+        return data["token"], expires_at
+
+
+def mint_token(
+    repo: str,
+    *,
+    app_id: str | None = None,
+    private_key: str | None = None,
+    permissions: dict | None = None,
+) -> str:
+    """Return a 1h installation access token (ghs_...) for owner/repo only."""
+    token, _ = mint_token_with_expiry(
+        repo, app_id=app_id, private_key=private_key, permissions=permissions
+    )
+    return token
+
+
+def get_or_mint_token(
+    repo: str,
+    *,
+    store: SqliteStore | None = None,
+    now: float | None = None,
+) -> str:
+    """A usable repo-scoped token: the stored one while unexpired, else a fresh mint.
+
+    The result (and its GitHub ``expires_at``) is persisted in the shared
+    ``tokens`` table, so a later call — or the worker's ``vm-tools token`` —
+    reuses it until shortly before it expires.
+    """
+    store = store or SqliteStore()
+    now = time.time() if now is None else now
+    row = store.get_token(repo)
+    if row is not None and float(row.get("expires_at") or 0) > now + TOKEN_MARGIN_S:
+        token = row.get("token")
+        if token:
+            return str(token)
+    token, expires_at = mint_token_with_expiry(repo)
+    store.set_token(repo, token, expires_at)
+    return token

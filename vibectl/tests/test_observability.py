@@ -6,7 +6,9 @@ import json
 from vibectl import api, cli
 from vibectl.config import Config
 from vibectl.fly import Runner
-from vibectl.metrics import METRICS_PATH, show_metrics
+from vibectl.metrics import show_metrics
+
+SCHEMA_VERSION = 2  # must match shared.CURRENT_SCHEMA_VERSION
 
 
 def _cfg(dry_run=False):
@@ -15,60 +17,94 @@ def _cfg(dry_run=False):
     )
 
 
+def _envelope(reply):
+    return {"exit_code": 0, "stdout": json.dumps(reply), "stderr": ""}
+
+
 class _ExecRunner:
-    """Minimal stub whose machine_exec returns a canned metrics.jsonl."""
+    """Minimal stub answering `vm-tools state list-runs` (no fly/subprocess)."""
 
-    def __init__(self, raw, dry_run=False):
-        self.raw = raw
+    def __init__(self, runs, dry_run=False):
+        self.runs = runs
         self.cfg = _cfg(dry_run)
-        self.calls = []
+        self.calls: list[list[str]] = []
 
-    def machine_exec(self, remote_cmd, *, capture=False, sensitive=False):
-        self.calls.append(remote_cmd)
-        return self.raw
+    def machine_id(self):
+        return "m"
+
+    def machine_exec_json(self, remote_cmd, *, sensitive=False, timeout=None):
+        self.calls.append(list(remote_cmd))
+        if self.cfg.dry_run:
+            return {}
+        method = remote_cmd[2]
+        if method == "schema-version":
+            return _envelope({"ok": True, "data": {"version": SCHEMA_VERSION}})
+        if method == "list-runs":
+            return _envelope({"ok": True, "data": self.runs})
+        raise AssertionError(f"unexpected vm-tools state method: {method}")
+
+    def machine_exec(self, remote_cmd, **kw):
+        raise AssertionError("metrics must be read through machine_exec_json")
 
 
-def _record(reason="idle", cost=1.25, sessions=None):
-    return json.dumps(
-        {
-            "started_at": 1_700_000_000,
-            "stopped_at": 1_700_003_600,
-            "reason": reason,
-            "llm_cost_usd": cost,
-            "sessions": sessions
+def _record(reason="idle", cost=1.25, total=None, sessions=None, id=7):
+    return {
+        "id": id,
+        "started_at": 1_700_000_000,
+        "stopped_at": 1_700_003_600,
+        "reason": reason,
+        "llm_cost_usd": cost,
+        "total_cost_usd": total if total is not None else cost + 0.05,
+        "sessions_json": json.dumps(
+            sessions
             if sessions is not None
-            else [{"id": "ses_1", "title": "repo work", "cost": cost, "tokens": None}],
-        }
-    )
+            else [{"id": "ses_1", "title": "repo work", "cost": cost, "tokens": None}]
+        ),
+    }
 
 
 def test_show_metrics_prints_runs(capsys):
-    raw = _record() + "\n" + _record(reason="max_uptime", cost=0.5) + "\n"
-    show_metrics(_ExecRunner(raw))
+    show_metrics(
+        _ExecRunner(
+            [_record(), _record(reason="max_uptime", cost=0.5, total=0.55, id=8)]
+        )
+    )
     out = capsys.readouterr().out
-    assert "run 2023-11-14" in out  # UTC-formatted start/stop
+    assert "run #7 2023-11-14" in out  # UTC-formatted start/stop
+    assert "run #8 2023-11-14" in out
     assert "reason=idle" in out
     assert "reason=max_uptime" in out
     assert "llm_cost_usd=$1.2500" in out
+    assert "llm_cost_usd=$0.5000" in out
+    assert "total_cost_usd=$1.3000" in out
     assert "ses_1" in out and "repo work" in out
 
 
-def test_show_metrics_reads_metrics_path(capsys):
-    r = _ExecRunner(_record())
+def test_show_metrics_reads_via_vm_tools_state(capsys):
+    r = _ExecRunner([_record()])
     show_metrics(r)
-    assert r.calls == [["cat", METRICS_PATH]]
+    # the schema check runs first (never migrates), then list-runs
+    assert r.calls == [
+        ["vm-tools", "state", "schema-version"],
+        ["vm-tools", "state", "list-runs"],
+    ]
+
+
+def test_show_metrics_tolerates_a_stale_sessions_list(capsys):
+    show_metrics(_ExecRunner([_record(sessions=[])]))
+    out = capsys.readouterr().out
+    assert "run #7 2023-11-14" in out
+    assert "ses_1" not in out
+
+    show_metrics(_ExecRunner([_record() | {"sessions_json": "not-json"}]))
+    out = capsys.readouterr().out
+    assert "run #7 2023-11-14" in out  # the run row still prints
+    assert "ses_1" not in out
 
 
 def test_show_metrics_no_records(capsys):
-    show_metrics(_ExecRunner(""))
+    show_metrics(_ExecRunner([]))
     assert "no VM runs recorded yet" in capsys.readouterr().out
-
-
-def test_show_metrics_skips_bad_lines(capsys):
-    show_metrics(_ExecRunner("not-json\n" + _record() + "\n"))
-    out = capsys.readouterr().out
-    assert "reason=idle" in out  # good line still printed
-    assert "not-json" not in out
 
 
 def test_dry_run_metrics_prints_fly_equivalent(monkeypatch, capsys):
@@ -80,7 +116,7 @@ def test_dry_run_metrics_prints_fly_equivalent(monkeypatch, capsys):
     assert rc == 0
     out = capsys.readouterr().out
     assert "fly machine exec" in out
-    assert METRICS_PATH in out
+    assert "vm-tools state list-runs" in out  # not `cat metrics.jsonl`
 
 
 def test_sessions_shows_cost_column(monkeypatch, capsys):

@@ -1,0 +1,19 @@
+[project]
+name = "shared"
+version = "0.1.0"
+description = "Shared VM state for vm-tools and vibectl: StateStore interface, SQLite store, migrations"
+requires-python = ">=3.11"
+dependencies = []
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/shared"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

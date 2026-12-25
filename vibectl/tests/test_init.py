@@ -57,8 +57,9 @@ def make_args(**kw) -> Namespace:
 def make_deploy_files(d: Path) -> None:
     """Complete build context next to fly.toml (what deploy copies)."""
     (d / "Dockerfile").write_text("FROM debian:bookworm-slim\n")
+    (d / ".dockerignore").write_text(".git\n")
     (d / "entrypoint.sh").write_text("#!/usr/bin/env bash\n")
-    for name in ("vm-tools", "skills", "home"):
+    for name in ("shared", "vm-tools", "skills", "home"):
         (d / name).mkdir()
         (d / name / "f").write_text("x\n")
 
@@ -286,6 +287,32 @@ def test_deploy_uses_temp_copy_never_touches_checkout(repo, monkeypatch):
         assert "secret123" not in (work / "fly.toml").read_text()
     finally:
         work.exists() and shutil.rmtree(work)
+
+
+def test_temp_deploy_context_includes_shared_and_skips_venvs(repo):
+    """The Dockerfile COPYs `shared`; venvs and caches never reach the build.
+
+    A copied `shared/.venv`/`vm-tools/.venv` would be huge and break
+    `uv tool install` inside the image.
+    """
+    make_deploy_files(repo)
+    (repo / "shared" / ".venv").mkdir()
+    (repo / "shared" / ".venv" / "pyvenv.cfg").write_text("venv\n")
+    (repo / "vm-tools" / ".pytest_cache").mkdir()
+    (repo / "vm-tools" / "__pycache__").mkdir()
+    (repo / "vm-tools" / "__pycache__" / "cli.cpython-313.pyc").write_text("junk")
+    (repo / "vm-tools" / "stray.pyc").write_text("junk")
+    assert "shared" in provision.DEPLOY_FILES  # Dockerfile: COPY shared /opt/shared
+    assert ".dockerignore" in provision.DEPLOY_FILES
+    with provision._temp_deploy_dir() as work:
+        for name in provision.DEPLOY_FILES:
+            assert (work / name).exists(), name
+        assert (work / "shared").is_dir()
+        assert (work / ".dockerignore").is_file()  # Docker honors it in the copy
+        assert not (work / "shared" / ".venv").exists()
+        assert not (work / "vm-tools" / ".pytest_cache").exists()
+        assert not (work / "vm-tools" / "__pycache__").exists()
+        assert not (work / "vm-tools" / "stray.pyc").exists()
 
 
 def test_deploy_without_region_deploys_checkout_default(repo, monkeypatch):

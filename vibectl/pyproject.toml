@@ -3,7 +3,7 @@ name = "vibectl"
 version = "0.1.0"
 description = "Set up and control a Fly.io coding VM from the machine running flyctl"
 requires-python = ">=3.11"
-dependencies = ["rich>=13.9"]
+dependencies = ["rich>=13.9", "shared"]
 
 [project.scripts]
 vibectl = "vibectl.cli:main"
@@ -14,6 +14,12 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/vibectl"]
+
+# The shared domain interface (StateStore/migrations), imported by BOTH vibectl
+# (local) and vm-tools (on the VM). Local path dependency; never published, so
+# the generic PyPI name is irrelevant.
+[tool.uv.sources]
+shared = { path = "../shared" }
 
 [dependency-groups]
 dev = ["pytest>=8"]

@@ -262,12 +262,40 @@ PER_COMMAND: dict[str, dict[object, str]] = {
     },
     "metrics": {
         Precondition.VM_RUNNING: (
-            "metrics are recorded on the VM's /data volume — start it with "
-            "`vibectl start`, then re-run `vibectl metrics`"
+            "metrics are recorded in the VM's state DB on its /data volume — start it "
+            "with `vibectl start`, then re-run `vibectl metrics`"
         ),
         ErrorKind.MACHINE_STOPPED: (
-            "`vibectl metrics` reads /data/state/metrics.jsonl on the VM — "
+            "`vibectl metrics` reads the state DB on the VM's /data volume — "
             "start the VM first"
+        ),
+    },
+    "failures": {
+        Precondition.VM_RUNNING: (
+            "failure notes live in the VM's state DB on its /data volume — start it "
+            "with `vibectl start`, then re-run `vibectl failures`"
+        ),
+        Precondition.PASSWORD_PRESENT: (
+            "`vibectl failures` needs OPENCODE_PASSWORD — recover it with "
+            "`vibectl password` and re-source the env file"
+        ),
+        ErrorKind.MACHINE_STOPPED: (
+            "`vibectl failures` reads the state DB on the VM — start the VM with "
+            "`vibectl start` first"
+        ),
+    },
+    "work": {
+        Precondition.VM_RUNNING: (
+            "`vibectl work` delegates to `vm-tools start-work` on the VM — start it "
+            "with `vibectl start` (it is NEVER auto-started)"
+        ),
+        Precondition.PASSWORD_PRESENT: (
+            "`vibectl work` needs OPENCODE_PASSWORD — recover it with "
+            "`vibectl password` and re-source the env file"
+        ),
+        ErrorKind.MACHINE_STOPPED: (
+            "`vibectl work` needs a running VM (it is never auto-started) — start it "
+            "with `vibectl start` and re-run the command"
         ),
     },
     "deploy": {

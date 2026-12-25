@@ -63,14 +63,34 @@ vibectl --dry-run start                   # print the fly commands (no flyctl ne
   `logs/vibectl-<app>.log` in the folder you invoke vibectl from. Stdout data
   is unchanged and `--dry-run` is logged too (tagged `[DRY]`). Override the
   location with `VIBECTL_LOG_DIR`.
+- **Shared VM state (SQLite on `/data`):** the VM's state DB is reached
+  only through `vm-tools state <method>` on the VM (`state.py`'s `ExecStore`
+  implements the shared `StateStore` interface over `fly machine exec --json`;
+  the schema version is verified on connect and never migrated locally).
+  `vibectl password` reads the `opencode_password` row, `vibectl metrics`
+  lists the recorded VM runs (`vm-tools state list-runs`), and
+  `vibectl failures [--work-item <id>] [--json]` dumps the agent-written
+  failure notes. Large values (prompt files, summaries) are uploaded with
+  `fly ssh sftp put -q --mode 0600` under a unique `/tmp` name, since the
+  exec request is size-limited.
 - **No idle-stop while connected:** `vibectl connect` / `proxy` (incl. `--web`)
-  pins the VM on `/data` via `fly machine exec` (expiry now+90s, refreshed every
-  30s, removed on exit). The watcher treats a live pin as busy. `--dry-run`
-  prints the `fly machine exec` equivalents and writes nothing.
-- **Cost / metrics:** `vibectl sessions` shows a per-session `cost` column;
-  `vibectl metrics` reads `/data/state/metrics.jsonl` via `fly machine exec`
-  and prints each past VM run (start/stop, reason, total `llm_cost_usd`,
-  per-session costs). `--dry-run` prints the fly equivalents.
+  holds a connect pin in the VM's state DB (`vm-tools state set-pin`, expiry
+  now+90s as float epoch seconds, refreshed every 30s by a console-silent
+  background thread, cleared on exit with an already-expired pin). The watcher
+  treats a live pin as busy. `--dry-run` prints the `fly machine exec`
+  equivalents and writes nothing.
+- **Work items (direct flow):** `vibectl work <prompt-file> --repo o/r
+  [--model REF] [--coding-model REFS]` uploads the prompt to the VM and runs
+  `vm-tools start-work` there — no `connect` session, no starter session; the
+  VM is **never** auto-started. `vibectl sessions --grouped [--json]` prints
+  one row per work item with the derived status (`pending`/`running`/
+  `succeeded`/`failed`) and the group cost; a starter shared by N work items
+  has its cost divided equally, and every session's cost is counted exactly
+  once (`total = grouped + ungrouped`).
+- **Cost / metrics:** `vibectl sessions` shows a per-session `cost` column
+  (fully cursor-paginated); `vibectl metrics` prints each past VM run
+  (start/stop, reason, `llm_cost_usd`, per-session costs) from the state DB.
+  `--dry-run` prints the fly equivalents.
 
 ## Dev
 
